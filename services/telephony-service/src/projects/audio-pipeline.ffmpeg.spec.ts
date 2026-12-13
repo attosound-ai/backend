@@ -9,6 +9,7 @@ import { mkdtempSync, promises as fs } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { AudioProcessorService } from "./audio-processor.service";
+import { encodePlan } from "./project-settings";
 
 const hasFfmpeg =
   spawnSync(process.env.FFMPEG_PATH || "ffmpeg", ["-version"]).status === 0 &&
@@ -225,5 +226,29 @@ maybe("audio pipeline with ffmpeg", () => {
     const window = await svc.generateWaveformData("s", 2048, 0.5, 0.6);
     expect(window.length).toBeGreaterThan(1000);
     expect(Math.max(...window)).toBeGreaterThan(0.1);
+  });
+
+  // Derrick Fogle, 12 dic: toda exportación con título o autor de dos
+  // palabras devolvía 500 porque fluent-ffmpeg partía "title=The Mirror".
+  it.each([
+    ["mp3", "The Mirror", "Derrick Fogle"],
+    ["aac", "Una", "Tres palabras aquí"],
+    ["flac", "Love & respect x1000", "derrickfogle75"],
+    ["wav", "The Mirror ", "Derrick Fogle"],
+  ])("exports %s with the title %j and the author %j kept whole", async (format, title, author) => {
+    const { svc } = makeService({});
+    const options = { format, title, author } as never;
+    const encode = (svc as unknown as {
+      encodeExport: (i: string, p: unknown, o: unknown) => Promise<{ tmpPath: string }>;
+    }).encodeExport.bind(svc);
+    const { tmpPath } = await encode(wav44, encodePlan(options), options);
+    const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format_tags", "-of", "json", tmpPath]);
+    const tags = Object.fromEntries(
+      Object.entries(JSON.parse(r.stdout.toString()).format.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]),
+    );
+    expect(tags.title).toBe(title);
+    expect(tags.artist).toBe(author);
+    expect(probe(tmpPath).ms).toBeGreaterThan(2900);
+    await fs.rm(tmpPath, { force: true });
   });
 });

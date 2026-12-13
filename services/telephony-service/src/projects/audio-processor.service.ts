@@ -796,8 +796,14 @@ export class AudioProcessorService {
             args.push("-id3v2_version", "3");
           }
         }
+        // Cada argumento por separado: con un arreglo, fluent-ffmpeg parte en
+        // dos todo elemento que tenga exactamente un espacio, así que
+        // "title=The Mirror" llegaba a ffmpeg como "title=The" y "Mirror", y
+        // ffmpeg tomaba "Mirror" como archivo de salida (código 234, export
+        // 500 con cualquier título o autor de dos palabras desde el 19 sep).
+        // Con varios argumentos la librería no parte nada.
         cmd
-          .outputOptions(args)
+          .outputOptions(...args)
           .output(outputPath)
           .on("end", () => resolve())
           .on("error", (err: Error) => reject(err))
