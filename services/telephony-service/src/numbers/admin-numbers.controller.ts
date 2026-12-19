@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   Post,
+  Query,
   ServiceUnavailableException,
   UnauthorizedException,
 } from "@nestjs/common";
@@ -36,6 +37,28 @@ export class AdminNumbersController {
     const data = await this.admin.assign(
       String(body?.userId ?? ""),
       String(body?.phoneNumberSid ?? ""),
+      body?.creatorName ?? null,
+    );
+    return { success: true, data };
+  }
+
+  /** Balance, price and numbers to buy; nothing is bought here. */
+  @Get("shop")
+  async shop(@Headers("x-admin-token") token: string, @Query("areaCode") areaCode?: string) {
+    requireAdmin(token);
+    return { success: true, data: await this.admin.shop(areaCode) };
+  }
+
+  /** Buys one exact number on Twilio (real money) and gives it to the creator. */
+  @Post("buy")
+  async buy(
+    @Headers("x-admin-token") token: string,
+    @Body() body: { userId?: string | number; phoneNumber?: string; creatorName?: string },
+  ) {
+    requireAdmin(token);
+    const data = await this.admin.buyAndAssign(
+      String(body?.userId ?? ""),
+      String(body?.phoneNumber ?? ""),
       body?.creatorName ?? null,
     );
     return { success: true, data };

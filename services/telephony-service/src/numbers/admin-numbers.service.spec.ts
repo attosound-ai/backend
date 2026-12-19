@@ -87,6 +87,10 @@ describe("AdminNumbersService", () => {
       listOwned: jest.fn(),
       fetchOwned: jest.fn(),
       configureForCalls: jest.fn(async () => owned({ voiceUrl: VOICE, statusCallback: STATUS })),
+      accountBalance: jest.fn(async () => ({ balance: 20, currency: "USD" })),
+      localMonthlyPrice: jest.fn(async () => ({ price: 1.15, currency: "USD" })),
+      searchAvailable: jest.fn(async () => []),
+      buy: jest.fn(),
     } as unknown as jest.Mocked<TwilioNumberService>;
     provisioning = {
       assignNumberToUser: jest.fn(async () => "+15005551234"),
@@ -293,6 +297,82 @@ describe("AdminNumbersService", () => {
           expect.objectContaining({ userId: "281", real: false }),
         ]),
       );
+    });
+  });
+
+  describe("buy", () => {
+    const NEW = "+18607431397";
+    const NEW_SID = `PN${"8607431397".padEnd(32, "0")}`;
+
+    it("buys the exact number already ringing our handlers and gives it to the creator", async () => {
+      hold("309", "+15005552125");
+      const bought = owned({ sid: NEW_SID, phoneNumber: NEW, voiceUrl: VOICE, statusCallback: STATUS });
+      twilio.buy.mockResolvedValue(bought);
+      twilio.fetchOwned.mockResolvedValue(bought);
+      twilio.accountBalance
+        .mockResolvedValueOnce({ balance: 20, currency: "USD" })
+        .mockResolvedValueOnce({ balance: 18.85, currency: "USD" });
+
+      const out = await service.buyAndAssign("309", NEW, "luna.q");
+
+      expect(twilio.buy).toHaveBeenCalledWith(NEW, VOICE, STATUS, "ATTO luna.q");
+      expect(out).toMatchObject({ userId: "309", phoneNumber: NEW, balanceAfter: 18.85 });
+      expect(tables.routes.find((r) => r.phoneNumber === NEW)).toMatchObject({ userId: "309", status: "active" });
+      expect(twilio.configureForCalls).not.toHaveBeenCalled();
+    });
+
+    it("refuses with a clear 402 when the balance is below the monthly price, and buys nothing", async () => {
+      twilio.accountBalance.mockResolvedValue({ balance: 0.9, currency: "USD" });
+      await expect(service.buyAndAssign("309", NEW, "luna.q")).rejects.toMatchObject({
+        status: 402,
+        message: expect.stringContaining("Add funds in Twilio"),
+      });
+      expect(twilio.buy).not.toHaveBeenCalled();
+    });
+
+    it("turns Twilio's own refusals into sentences", async () => {
+      twilio.buy.mockRejectedValue(Object.assign(new Error("not available"), { status: 400, code: 21422 }));
+      await expect(service.buyAndAssign("309", NEW, null)).rejects.toThrow("Someone else just took that number");
+      expect(tables.routes).toHaveLength(0);
+    });
+
+    it("says the number stays bought when giving it fails after the purchase", async () => {
+      hold("250", NEW);
+      const bought = owned({ sid: NEW_SID, phoneNumber: NEW, voiceUrl: VOICE, statusCallback: STATUS });
+      twilio.buy.mockResolvedValue(bought);
+      twilio.fetchOwned.mockResolvedValue(bought);
+      await expect(service.buyAndAssign("309", NEW, null)).rejects.toThrow("was bought but could not be given");
+    });
+
+    it("refuses malformed input and a second purchase for the same creator at once", async () => {
+      await expect(service.buyAndAssign("abc", NEW, null)).rejects.toThrow("userId");
+      await expect(service.buyAndAssign("309", "8607431397", null)).rejects.toThrow("US number");
+      let release!: () => void;
+      twilio.accountBalance.mockImplementationOnce(
+        () => new Promise((r) => (release = () => r({ balance: 20, currency: "USD" }))),
+      );
+      twilio.buy.mockRejectedValue(Object.assign(new Error("x"), { status: 400, code: 21422 }));
+      const first = service.buyAndAssign("309", NEW, null);
+      await expect(service.buyAndAssign("309", NEW, null)).rejects.toThrow("already being bought");
+      release();
+      await expect(first).rejects.toThrow();
+    });
+  });
+
+  describe("shop", () => {
+    it("reports balance, price, affordability and the numbers, buying nothing", async () => {
+      twilio.accountBalance.mockResolvedValue({ balance: 2.05, currency: "USD" });
+      twilio.searchAvailable.mockResolvedValue([
+        { phoneNumber: "+18607431397", friendlyName: "(860) 743-1397", locality: "New London", region: "CT" },
+      ]);
+      const out = await service.shop("860");
+      expect(twilio.searchAvailable).toHaveBeenCalledWith("US", { areaCode: "860", limit: 10 });
+      expect(out).toMatchObject({ balance: 2.05, monthlyPrice: 1.15, canAfford: true, areaCode: "860" });
+      expect(twilio.buy).not.toHaveBeenCalled();
+
+      twilio.accountBalance.mockResolvedValue({ balance: 1, currency: "USD" });
+      expect((await service.shop()).canAfford).toBe(false);
+      await expect(service.shop("86")).rejects.toThrow("3 digits");
     });
   });
 });

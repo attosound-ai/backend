@@ -3,6 +3,8 @@ import {
   ConflictException,
   Injectable,
   Logger,
+  HttpException,
+  HttpStatus,
   NotFoundException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
@@ -12,7 +14,7 @@ import { ProvisionedNumber } from "../entities/provisioned-number.entity";
 import { PhoneNumberAssignment } from "../entities/phone-number-assignment.entity";
 import { OutboxService } from "../outbox/outbox.service";
 import { NumberProvisioningService } from "./number-provisioning.service";
-import { OwnedNumber, TwilioNumberService } from "./twilio-number.service";
+import { AvailableNumber, OwnedNumber, TwilioNumberService } from "./twilio-number.service";
 
 /** How a bought Twilio number stands for the admin panel. */
 export type AdminNumberState = "free" | "assigned" | "protected";
@@ -47,6 +49,36 @@ export interface AssignResult {
   /** Numbers the creator held before, and where each one went. */
   previous: { phoneNumber: string; now: "pool" | "held" }[];
   unchanged: boolean;
+}
+
+/** What the panel needs to buy a number: money, price and choices. */
+export interface NumberShop {
+  balance: number | null;
+  currency: string;
+  /** Monthly price of a local US number; null when Twilio would not say. */
+  monthlyPrice: number | null;
+  /** False when the balance is below the price: Twilio would refuse the purchase. */
+  canAfford: boolean;
+  areaCode: string | null;
+  available: AvailableNumber[];
+}
+
+export interface BuyResult extends AssignResult {
+  balanceAfter: number | null;
+}
+
+/** A Twilio API error (RestException) as the panel should read it. */
+export function twilioErrorMessage(err: unknown): string | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as { code?: number; message?: string; status?: number };
+  if (typeof e.code !== "number" || typeof e.status !== "number") return null;
+  if (e.code === 21422 || e.code === 21452) {
+    return "Someone else just took that number. Search again and pick another.";
+  }
+  if (e.code === 20003 || /fund|balance/i.test(e.message ?? "")) {
+    return "Twilio refused the purchase: the balance is too low. Add funds in Twilio (Console, Billing) and try again.";
+  }
+  return `Twilio refused it (error ${e.code}): ${e.message ?? "no details"}`;
 }
 
 /**
@@ -85,6 +117,102 @@ export class AdminNumbersService {
       voiceUrl: `${base}/telephony/webhooks/voice/incoming`,
       statusUrl: `${base}/telephony/webhooks/voice/status`,
     };
+  }
+
+  /**
+   * Balance, monthly price and up to 10 numbers to buy, optionally in one
+   * area code. Read only: nothing is bought here.
+   */
+  async shop(areaCodeRaw?: string | null): Promise<NumberShop> {
+    const areaCode = String(areaCodeRaw ?? "").trim() || null;
+    if (areaCode && !/^\d{3}$/.test(areaCode)) {
+      throw new BadRequestException("The area code is 3 digits, like 860");
+    }
+    const [money, price, available] = await Promise.all([
+      this.twilioNumbers.accountBalance().catch(() => null),
+      this.twilioNumbers.localMonthlyPrice("US").catch(() => null),
+      this.twilioNumbers.searchAvailable("US", { areaCode: areaCode ?? undefined, limit: 10 }),
+    ]);
+    return {
+      balance: money?.balance ?? null,
+      currency: money?.currency ?? price?.currency ?? "USD",
+      monthlyPrice: price?.price ?? null,
+      canAfford: money != null && price != null ? money.balance >= price.price : money != null,
+      areaCode,
+      available,
+    };
+  }
+
+  private buying = new Set<string>();
+
+  /**
+   * Buy one exact number on Twilio and give it to the creator in the same
+   * click. Checks the balance first so a short account gets a clear message
+   * instead of a Twilio error. If the purchase succeeds but giving it fails,
+   * the number stays bought, free in the panel, and the message says so.
+   */
+  async buyAndAssign(
+    userIdRaw: string,
+    phoneNumberRaw: string,
+    creatorNameRaw?: string | null,
+  ): Promise<BuyResult> {
+    const userId = String(userIdRaw ?? "").trim();
+    const phoneNumber = String(phoneNumberRaw ?? "").trim();
+    const creatorName = (creatorNameRaw ?? "").toString().trim().slice(0, 100) || null;
+    if (!/^\d+$/.test(userId)) {
+      throw new BadRequestException("userId must be the numeric id of the creator");
+    }
+    if (!/^\+1\d{10}$/.test(phoneNumber)) {
+      throw new BadRequestException("phoneNumber must be a US number like +18601234567");
+    }
+    if (this.buying.has(userId)) {
+      throw new ConflictException("A number is already being bought for this creator. Wait a moment.");
+    }
+    this.buying.add(userId);
+    try {
+      const [money, price] = await Promise.all([
+        this.twilioNumbers.accountBalance(),
+        this.twilioNumbers.localMonthlyPrice("US").catch(() => null),
+      ]);
+      if (price && money.balance < price.price) {
+        throw new HttpException(
+          `The Twilio balance is ${formatMoney(money.balance, money.currency)} and a number costs ` +
+            `${formatMoney(price.price, price.currency)} a month. Add funds in Twilio (Console, Billing) first.`,
+          HttpStatus.PAYMENT_REQUIRED,
+        );
+      }
+
+      const { voiceUrl, statusUrl } = this.webhookUrls();
+      let bought: OwnedNumber;
+      try {
+        bought = await this.twilioNumbers.buy(
+          phoneNumber,
+          voiceUrl,
+          statusUrl,
+          `ATTO ${creatorName ?? `user ${userId}`}`.slice(0, 64),
+        );
+      } catch (err) {
+        const message = twilioErrorMessage(err);
+        if (message) throw new ConflictException(message);
+        throw err;
+      }
+
+      let assigned: AssignResult;
+      try {
+        assigned = await this.assign(userId, bought.sid, creatorName);
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        this.logger.error(`ADMIN: bought ${bought.phoneNumber} but could not give it to ${userId}: ${why}`);
+        throw new ConflictException(
+          `${bought.phoneNumber} was bought but could not be given: ${why}. ` +
+            "It is in Numbers ready to give; try Give number again.",
+        );
+      }
+      const after = await this.twilioNumbers.accountBalance().catch(() => null);
+      return { ...assigned, balanceAfter: after?.balance ?? null };
+    } finally {
+      this.buying.delete(userId);
+    }
   }
 
   /** Every bought number with its owner, plus every active route. */
@@ -359,4 +487,8 @@ export class AdminNumbersService {
     await manager.update(PhoneNumberAssignment, stray, { status: "inactive" });
     return previous;
   }
+}
+
+function formatMoney(amount: number, currency: string): string {
+  return currency === "USD" ? `$${amount.toFixed(2)}` : `${amount.toFixed(2)} ${currency}`;
 }

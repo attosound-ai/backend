@@ -112,6 +112,48 @@ export class TwilioNumberService {
     };
   }
 
+  /** What is left on the Twilio account; numbers and calls are paid from it. */
+  async accountBalance(): Promise<{ balance: number; currency: string }> {
+    const b = await this.withRetry(() => this.twilioClient.balance.fetch(), "balance");
+    return { balance: Number(b.balance), currency: b.currency };
+  }
+
+  /** Monthly price of a local number in `country`, null when Twilio has none. */
+  async localMonthlyPrice(country = "US"): Promise<{ price: number; currency: string } | null> {
+    const c = await this.withRetry(
+      () => this.twilioClient.pricing.v1.phoneNumbers.countries(country).fetch(),
+      "localMonthlyPrice",
+    );
+    const local = c.phoneNumberPrices.find((p) => p.numberType === "local");
+    const price = Number(local?.currentPrice ?? local?.basePrice);
+    return Number.isFinite(price) && price > 0 ? { price, currency: c.priceUnit } : null;
+  }
+
+  /**
+   * Buy one exact number, already pointed at our call handlers (admin panel,
+   * Dec 19 2026). Never retried: a timeout after Twilio charged would buy a
+   * second number on the retry, and Twilio answers a repeat of the same
+   * number with an error anyway.
+   */
+  async buy(
+    phoneNumber: string,
+    voiceUrl: string,
+    statusCallbackUrl: string,
+    friendlyName: string,
+  ): Promise<OwnedNumber> {
+    this.logger.log(`ADMIN: buying ${phoneNumber}`);
+    const n = await this.twilioClient.incomingPhoneNumbers.create({
+      phoneNumber,
+      friendlyName,
+      voiceUrl,
+      voiceMethod: "POST",
+      statusCallback: statusCallbackUrl,
+      statusCallbackMethod: "POST",
+    });
+    this.logger.log(`ADMIN: bought ${n.phoneNumber} sid=${n.sid}`);
+    return this.toOwned(n);
+  }
+
   /** Release (delete) a provisioned phone number from the Twilio account. */
   async release(twilioNumberSid: string): Promise<void> {
     this.logger.log(`Releasing number: sid=${twilioNumberSid}`);
