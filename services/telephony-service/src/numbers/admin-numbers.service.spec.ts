@@ -321,6 +321,16 @@ describe("AdminNumbersService", () => {
       expect(twilio.configureForCalls).not.toHaveBeenCalled();
     });
 
+    it("reports the balance minus the price while Twilio still shows the old one", async () => {
+      hold("309", "+15005552125");
+      const bought = owned({ sid: NEW_SID, phoneNumber: NEW, voiceUrl: VOICE, statusCallback: STATUS });
+      twilio.buy.mockResolvedValue(bought);
+      twilio.fetchOwned.mockResolvedValue(bought);
+      twilio.accountBalance.mockResolvedValue({ balance: 2.05, currency: "USD" });
+      const out = await service.buyAndAssign("309", NEW, null);
+      expect(out.balanceAfter).toBe(0.9);
+    });
+
     it("refuses with a clear 402 when the balance is below the monthly price, and buys nothing", async () => {
       twilio.accountBalance.mockResolvedValue({ balance: 0.9, currency: "USD" });
       await expect(service.buyAndAssign("309", NEW, "luna.q")).rejects.toMatchObject({

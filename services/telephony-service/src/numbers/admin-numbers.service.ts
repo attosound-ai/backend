@@ -208,8 +208,14 @@ export class AdminNumbersService {
             "It is in Numbers ready to give; try Give number again.",
         );
       }
+      // Twilio's balance lags the charge by a few seconds (Dec 19 2026: it
+      // still said $2.05 right after a $1.15 purchase), so never report more
+      // than what was there minus the price.
       const after = await this.twilioNumbers.accountBalance().catch(() => null);
-      return { ...assigned, balanceAfter: after?.balance ?? null };
+      const expected = price ? money.balance - price.price : null;
+      const balanceAfter =
+        after == null ? expected : expected == null ? after.balance : Math.min(after.balance, expected);
+      return { ...assigned, balanceAfter: balanceAfter == null ? null : Math.round(balanceAfter * 100) / 100 };
     } finally {
       this.buying.delete(userId);
     }
