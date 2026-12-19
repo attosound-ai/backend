@@ -221,6 +221,66 @@ export class AdminNumbersService {
     }
   }
 
+  /**
+   * Delete a FREE number from the Twilio account so it stops being billed
+   * (admin panel, Dec 19 2026). Irreversible: the number goes back to Twilio
+   * and anyone can buy it. Refuses a number a creator holds (take it off them
+   * first) and the platform's own numbers. Twilio is called inside the
+   * transaction, with the row locked, so nobody can be given the number while
+   * it is being deleted, and a Twilio failure changes nothing.
+   */
+  async releaseFromTwilio(twilioNumberSidRaw: string): Promise<{ phoneNumber: string; released: true }> {
+    const sid = String(twilioNumberSidRaw ?? "").trim();
+    if (!/^PN[0-9a-fA-F]{32}$/.test(sid)) {
+      throw new BadRequestException("phoneNumberSid must be a Twilio number SID (PN...)");
+    }
+    const owned = await this.twilioNumbers.fetchOwned(sid);
+    if (!owned) {
+      throw new NotFoundException("That number is no longer on the Twilio account");
+    }
+    const phoneNumber = owned.phoneNumber;
+    if (NumberProvisioningService.protectedNumbers().has(phoneNumber)) {
+      throw new ConflictException(
+        `${phoneNumber} is a platform number (bridge or SMS sender) and cannot be released`,
+      );
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      const row = await manager.findOne(ProvisionedNumber, {
+        where: [{ twilioNumberSid: sid }, { phoneNumber }],
+        lock: { mode: "pessimistic_write" },
+      });
+      const route = await manager.findOne(PhoneNumberAssignment, { where: { phoneNumber } });
+      const holder =
+        route && route.status === "active"
+          ? route.userId
+          : row && row.status === "assigned"
+            ? row.userId
+            : null;
+      if (holder) {
+        throw new ConflictException(
+          `${phoneNumber} belongs to user ${holder}. Remove it from them first.`,
+        );
+      }
+
+      await this.twilioNumbers.release(sid);
+
+      if (row) {
+        row.status = "released";
+        row.userId = null;
+        row.subscriptionId = null;
+        row.releasedAt = new Date();
+        await manager.save(ProvisionedNumber, row);
+      }
+      if (route) {
+        await manager.update(PhoneNumberAssignment, { phoneNumber }, { status: "inactive" });
+      }
+    });
+
+    this.logger.log(`ADMIN: ${phoneNumber} (${sid}) released from Twilio`);
+    return { phoneNumber, released: true };
+  }
+
   /** Every bought number with its owner, plus every active route. */
   async overview(): Promise<AdminNumbersOverview> {
     const [owned, active] = await Promise.all([

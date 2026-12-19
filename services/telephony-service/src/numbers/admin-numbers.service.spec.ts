@@ -91,6 +91,7 @@ describe("AdminNumbersService", () => {
       localMonthlyPrice: jest.fn(async () => ({ price: 1.15, currency: "USD" })),
       searchAvailable: jest.fn(async () => []),
       buy: jest.fn(),
+      release: jest.fn(async () => undefined),
     } as unknown as jest.Mocked<TwilioNumberService>;
     provisioning = {
       assignNumberToUser: jest.fn(async () => "+15005551234"),
@@ -366,6 +367,44 @@ describe("AdminNumbersService", () => {
       await expect(service.buyAndAssign("309", NEW, null)).rejects.toThrow("already being bought");
       release();
       await expect(first).rejects.toThrow();
+    });
+  });
+
+  describe("releaseFromTwilio", () => {
+    it("deletes a free number from Twilio and marks its row released", async () => {
+      hold("281", REAL, { twilioNumberSid: SID, status: "held", userId: null });
+      tables.routes[0].status = "inactive";
+      twilio.fetchOwned.mockResolvedValue(owned());
+      const out = await service.releaseFromTwilio(SID);
+      expect(out).toEqual({ phoneNumber: REAL, released: true });
+      expect(twilio.release).toHaveBeenCalledWith(SID);
+      expect(tables.numbers[0]).toMatchObject({ status: "released", userId: null });
+    });
+
+    it("refuses a number a creator holds, and leaves Twilio alone", async () => {
+      hold("250", REAL, { twilioNumberSid: SID });
+      twilio.fetchOwned.mockResolvedValue(owned());
+      await expect(service.releaseFromTwilio(SID)).rejects.toThrow("belongs to user 250");
+      expect(twilio.release).not.toHaveBeenCalled();
+      expect(tables.numbers[0].status).toBe("assigned");
+    });
+
+    it("refuses the platform numbers, unknown SIDs and malformed input", async () => {
+      twilio.fetchOwned.mockResolvedValue(owned({ phoneNumber: "+16825550000" }));
+      await expect(service.releaseFromTwilio(SID)).rejects.toThrow("platform number");
+      twilio.fetchOwned.mockResolvedValue(null);
+      await expect(service.releaseFromTwilio(SID)).rejects.toThrow("no longer on the Twilio account");
+      await expect(service.releaseFromTwilio("PN123")).rejects.toThrow("SID");
+      expect(twilio.release).not.toHaveBeenCalled();
+    });
+
+    it("changes nothing when Twilio fails", async () => {
+      hold("281", REAL, { twilioNumberSid: SID, status: "held", userId: null });
+      tables.routes[0].status = "inactive";
+      twilio.fetchOwned.mockResolvedValue(owned());
+      twilio.release.mockRejectedValue(new Error("Twilio down"));
+      await expect(service.releaseFromTwilio(SID)).rejects.toThrow("Twilio down");
+      expect(tables.numbers[0].status).toBe("held");
     });
   });
 

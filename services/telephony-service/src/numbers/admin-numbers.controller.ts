@@ -64,6 +64,16 @@ export class AdminNumbersController {
     return { success: true, data };
   }
 
+  /** Deletes a free number from Twilio so it stops being billed. Irreversible. */
+  @Post("release")
+  async release(
+    @Headers("x-admin-token") token: string,
+    @Body() body: { phoneNumberSid?: string },
+  ) {
+    requireAdmin(token);
+    return { success: true, data: await this.admin.releaseFromTwilio(String(body?.phoneNumberSid ?? "")) };
+  }
+
   @Post("unassign")
   async unassign(
     @Headers("x-admin-token") token: string,
