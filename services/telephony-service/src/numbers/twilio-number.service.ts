@@ -9,6 +9,16 @@ export interface AvailableNumber {
   region: string;
 }
 
+/** A number bought on the Twilio account, as the admin panel sees it. */
+export interface OwnedNumber {
+  sid: string;
+  phoneNumber: string;
+  friendlyName: string;
+  voiceUrl: string;
+  statusCallback: string;
+  boughtAt: string | null;
+}
+
 export interface ProvisionResult {
   twilioNumberSid: string;
   phoneNumber: string;
@@ -107,6 +117,77 @@ export class TwilioNumberService {
     this.logger.log(`Releasing number: sid=${twilioNumberSid}`);
     await this.twilioClient.incomingPhoneNumbers(twilioNumberSid).remove();
     this.logger.log(`Number released: sid=${twilioNumberSid}`);
+  }
+
+  /**
+   * Every number bought on the Twilio account (Dec 19 2026, admin panel).
+   * Real numbers only: the dev mode placeholders (+1500555xxxx) were never
+   * bought, so they are not here.
+   */
+  async listOwned(): Promise<OwnedNumber[]> {
+    const list = await this.withRetry(
+      () => this.twilioClient.incomingPhoneNumbers.list({ limit: 1000 }),
+      "listOwned",
+    );
+    return list.map((n) => this.toOwned(n));
+  }
+
+  /** One bought number by its SID, or null when the account has no such number. */
+  async fetchOwned(twilioNumberSid: string): Promise<OwnedNumber | null> {
+    try {
+      const n = await this.withRetry(
+        () => this.twilioClient.incomingPhoneNumbers(twilioNumberSid).fetch(),
+        "fetchOwned",
+      );
+      return this.toOwned(n);
+    } catch (err: unknown) {
+      if (err && typeof err === "object" && (err as { status?: number }).status === 404) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Point a bought number at our call handlers exactly like a number bought by
+   * provision(): incoming voice and call status, both POST. A number bought by
+   * hand in the Twilio console has neither, so it would ring nowhere.
+   */
+  async configureForCalls(
+    twilioNumberSid: string,
+    voiceUrl: string,
+    statusCallbackUrl: string,
+  ): Promise<OwnedNumber> {
+    const n = await this.withRetry(
+      () =>
+        this.twilioClient.incomingPhoneNumbers(twilioNumberSid).update({
+          voiceUrl,
+          voiceMethod: "POST",
+          statusCallback: statusCallbackUrl,
+          statusCallbackMethod: "POST",
+        }),
+      "configureForCalls",
+    );
+    this.logger.log(`Call webhooks set for sid=${twilioNumberSid}`);
+    return this.toOwned(n);
+  }
+
+  private toOwned(n: {
+    sid: string;
+    phoneNumber: string;
+    friendlyName: string;
+    voiceUrl: string;
+    statusCallback: string;
+    dateCreated: Date;
+  }): OwnedNumber {
+    return {
+      sid: n.sid,
+      phoneNumber: n.phoneNumber,
+      friendlyName: n.friendlyName,
+      voiceUrl: n.voiceUrl || "",
+      statusCallback: n.statusCallback || "",
+      boughtAt: n.dateCreated ? new Date(n.dateCreated).toISOString() : null,
+    };
   }
 
   /** Update the voice webhook URL for an existing number. */

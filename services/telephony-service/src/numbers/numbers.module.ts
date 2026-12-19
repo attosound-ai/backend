@@ -5,6 +5,8 @@ import { PhoneNumberAssignment } from "../entities/phone-number-assignment.entit
 import { TwilioNumberService } from "./twilio-number.service";
 import { NumberProvisioningService } from "./number-provisioning.service";
 import { NumbersController } from "./numbers.controller";
+import { AdminNumbersController } from "./admin-numbers.controller";
+import { AdminNumbersService } from "./admin-numbers.service";
 import { KafkaModule } from "../kafka/kafka.module";
 import { OutboxModule } from "../outbox/outbox.module";
 
@@ -14,8 +16,8 @@ import { OutboxModule } from "../outbox/outbox.module";
     forwardRef(() => KafkaModule),
     OutboxModule,
   ],
-  controllers: [NumbersController],
-  providers: [TwilioNumberService, NumberProvisioningService],
+  controllers: [NumbersController, AdminNumbersController],
+  providers: [TwilioNumberService, NumberProvisioningService, AdminNumbersService],
   exports: [TwilioNumberService, NumberProvisioningService],
 })
 export class NumbersModule {}

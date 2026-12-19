@@ -35,7 +35,11 @@ export class ProvisionedNumber {
   // Kept as a row so the history of who held which number survives.
   // reserved: a platform number (OTP sender, bridge), never handed to a user
   // by the pool (it only takes available) and never deleted from Twilio.
-  status: "available" | "assigned" | "releasing" | "released" | "reserved";
+  // held (Dec 19 2026): a real number the admin panel took off a creator. It
+  // stays bought and shows as free in the panel, but the automatic pool never
+  // hands it out: the pool only takes `available`, and a real number given to
+  // the next stranger who signs up would be a surprise.
+  status: "available" | "assigned" | "releasing" | "released" | "reserved" | "held";
 
   @Column({ type: "timestamptz", nullable: true })
   assignedAt: Date | null;
