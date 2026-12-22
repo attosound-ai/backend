@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"errors"
-	"strconv"
 
 	"github.com/atto-sound/user-service/internal/middleware"
 	"github.com/atto-sound/user-service/internal/models"
@@ -271,35 +270,6 @@ func (h *SignupHandler) Abandon(c *fiber.Ctx) error {
 		return mapSignupErr(c, err)
 	}
 	return c.SendStatus(fiber.StatusNoContent)
-}
-
-// AddManagedCreator handles POST /users/me/managed-creator (full session
-// token). A signed in standard account adds the creator it represents; see
-// services/managed_creator.go for why this is not a signup step.
-func (h *SignupHandler) AddManagedCreator(c *fiber.Ctx) error {
-	claims, ok := c.Locals("claims").(*middleware.JWTClaims)
-	if !ok || claims == nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.APIResponse{Success: false, Error: "unauthorized"})
-	}
-	callerID, err := strconv.ParseUint(claims.UserID, 10, 64)
-	if err != nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.APIResponse{Success: false, Error: "unauthorized"})
-	}
-	var req services.AddManagedCreatorRequest
-	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(models.APIResponse{Success: false, Error: "invalid request body"})
-	}
-	result, err := h.svc.AddManagedCreator(c.Context(), callerID, &req)
-	if err != nil {
-		switch {
-		case errors.Is(err, services.ErrCannotAddCreator):
-			return c.Status(fiber.StatusForbidden).JSON(models.APIResponse{Success: false, Error: err.Error()})
-		case errors.Is(err, services.ErrAccountNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.APIResponse{Success: false, Error: err.Error()})
-		}
-		return mapSignupErr(c, err)
-	}
-	return c.Status(fiber.StatusCreated).JSON(models.APIResponse{Success: true, Data: result})
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
