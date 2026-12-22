@@ -43,6 +43,15 @@ import {
   type StoragePlan,
 } from "./audio-format";
 import { PicosEnFlujo } from "./peak-stream";
+import {
+  describeLoudness,
+  loudnessFilters,
+  parseEbur128Summary,
+  planLoudnessGain,
+  SAFETY_LIMIT_DBFS,
+  type LoudnessMeasure,
+  type LoudnessPlan,
+} from "./loudness";
 
 /** El binario de ffmpeg: el mismo que usa fluent-ffmpeg. */
 const FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
@@ -416,6 +425,9 @@ export class AudioProcessorService {
    * los canales del original, y dice cuáles son (leídos de la cabecera del
    * WAV escrito, sin otro ffprobe). El original baja a disco en flujo: un
    * segmento de 48 kHz ya no se junta entero en memoria.
+   *
+   * La exportación pide `pcm_f32le`: un AAC decodificado puede pasar de
+   * 0 dBFS y en 16 bits se recortaría antes de aplicar la ganancia.
    */
   async cutSegmentToFile(
     bucket: string,
@@ -423,6 +435,7 @@ export class AudioProcessorService {
     startMs: number,
     endMs: number,
     outputPath: string,
+    codec: "pcm_s16le" | "pcm_f32le" = "pcm_s16le",
   ): Promise<MixInputFormat> {
     const ext = key.toLowerCase().endsWith(".m4a") ? "m4a" : "wav";
     const tmpInput = join(tmpdir(), `cut-in-${randomUUID()}.${ext}`);
@@ -433,7 +446,7 @@ export class AudioProcessorService {
           .setStartTime(startMs / 1000)
           .setDuration((endMs - startMs) / 1000)
           .output(outputPath)
-          .outputOptions(["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav"])
+          .outputOptions(["-map", "0:a:0", "-vn", "-c:a", codec, "-f", "wav"])
           .on("end", () => resolve())
           .on("error", (err: Error) => reject(err))
           .run();
@@ -521,7 +534,10 @@ export class AudioProcessorService {
   }
 
   /**
-   * Mix multiple audio files together using amix filter.
+   * Mix multiple audio files together using amix filter. La suma se escribe
+   * en float de 32 bits: en 16 bits todo lo que pasara de 0 dBFS se recortaba
+   * aquí (0,24 % de las muestras del proyecto f86f1b8f, 22 dic 2026), antes de
+   * que la normalización pudiera bajarlo.
    */
   private async mixFiles(files: string[], outputPath: string): Promise<void> {
     if (files.length === 1) {
@@ -539,6 +555,7 @@ export class AudioProcessorService {
           `amix=inputs=${files.length}:duration=longest:normalize=0`,
         )
         .output(outputPath)
+        .outputOptions(["-c:a", "pcm_f32le", "-f", "wav"])
         .on("end", () => resolve())
         .on("error", (err: Error) => reject(err))
         .run();
@@ -546,29 +563,81 @@ export class AudioProcessorService {
   }
 
   /**
-   * Loudness-normalize a WAV to a comfortable listening level (~-16 LUFS).
-   * The Securus line delivers very quiet audio (measured ~-34 LUFS on real
-   * recordings), so without this the user has to crank playback, which surfaces
-   * the line's noise floor ("so quiet that when we turn them up it sounds like
-   * shit"). loudnorm applies gentle leveling to a broadcast-ish target. Callers
-   * fall back to the un-normalized mix if this throws, so an export never fails
-   * over a normalization hiccup.
+   * Mide la sonoridad integrada y los picos (de muestra y verdadero) de un
+   * archivo con ebur128. Es una pasada de solo lectura: no escribe audio.
+   */
+  async measureLoudness(inputPath: string): Promise<LoudnessMeasure> {
+    const stderr = await new Promise<string>((resolve, reject) => {
+      const proc = spawn(FFMPEG_BIN, [
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        inputPath,
+        "-map",
+        "0:a:0",
+        "-af",
+        "ebur128=peak=sample+true:framelog=quiet",
+        "-f",
+        "null",
+        "-",
+      ]);
+      let err = "";
+      proc.stderr.on("data", (d: Buffer) => {
+        err += d.toString();
+        // Solo hace falta el resumen del final.
+        if (err.length > 64 * 1024) err = err.slice(-32 * 1024);
+      });
+      proc.on("error", reject);
+      proc.on("close", (code) =>
+        code === 0 ? resolve(err) : reject(new Error(`ebur128 exit ${code}: ${err.slice(-400)}`)),
+      );
+    });
+    const measure = parseEbur128Summary(stderr);
+    if (!measure) throw new Error("ebur128 printed no summary");
+    return measure;
+  }
+
+  /**
+   * Lleva la mezcla a un nivel de escucha cómodo (~-16 LUFS) con UNA ganancia
+   * fija, y escribe el WAV PCM de 16 bits que se entrega.
+   *
+   * La línea de Securus llega muy baja (~-34 LUFS medidos), por eso existe
+   * este paso. Hasta el 22 dic 2026 era `loudnorm` en una pasada, que es su
+   * modo dinámico: comprimía y movía el nivel a lo largo del tiempo, y una
+   * mezcla hecha con cuidado en el editor salía publicada con otra dinámica
+   * (ver loudness.ts). Ahora se mide y se aplica una ganancia que no pasa de
+   * -1,5 dBTP; si eso deja la mezcla por debajo de -16, se queda por debajo.
+   *
+   * Conserva la frecuencia de la mezcla: loudnorm la subía a 192 kHz (un
+   * post de 77 s pesó 29,6 MB, 28 sep 2026); `-ar` queda explícito igual.
    */
   private async normalizeLoudness(
     inputPath: string,
     outputPath: string,
+    sampleRate: number,
+    projectId: string,
+  ): Promise<LoudnessPlan> {
+    const measure = await this.measureLoudness(inputPath);
+    const plan = planLoudnessGain(measure);
+    this.logger.log(`Export loudness: project=${projectId} ${describeLoudness(measure, plan)}`);
+    await this.writePcm16(inputPath, outputPath, sampleRate, loudnessFilters(plan));
+    return plan;
+  }
+
+  /** Escribe el WAV PCM de 16 bits final, con los filtros dados (o ninguno). */
+  private async writePcm16(
+    inputPath: string,
+    outputPath: string,
+    sampleRate: number,
+    filters: string[],
   ): Promise<void> {
-    // loudnorm resamples to 192 kHz unless told otherwise, so every export
-    // came out 24 times the size of its 8 kHz mix: a 77 s take weighed
-    // 29.6 MB and the post was refused (client, Sep 28 2026). Keep the rate
-    // the mix already has.
-    const sampleRate =
-      (await this.probeAudio(inputPath).catch(() => null))?.sampleRate || 8000;
     await new Promise<void>((resolve, reject) => {
-      ffmpeg(inputPath)
-        .audioFilters("loudnorm=I=-16:TP=-1.5:LRA=11")
+      const cmd = ffmpeg(inputPath);
+      if (filters.length > 0) cmd.audioFilters(filters);
+      cmd
         .output(outputPath)
-        .outputOptions(["-ar", String(sampleRate)])
+        .outputOptions(["-ar", String(sampleRate), "-c:a", "pcm_s16le", "-f", "wav"])
         .on("end", () => resolve())
         .on("error", (err: Error) => reject(err))
         .run();
@@ -706,14 +775,16 @@ export class AudioProcessorService {
       cmd
         .complexFilter(filter, "out")
         .output(outputPath)
-        .outputOptions(["-c:a", "pcm_s16le", "-f", "wav"])
+        // Float: con la ganancia del carril (+9, +11 dB) un pico pasa de
+        // 0 dBFS, y en 16 bits se recortaba aquí mismo.
+        .outputOptions(["-c:a", "pcm_f32le", "-f", "wav"])
         .on("end", () => resolve())
         .on("error", (err: Error) => reject(err))
         .run();
     });
   }
 
-  /** Run a plain audio filter chain over a WAV, writing a new WAV. */
+  /** Run a plain audio filter chain over a WAV, writing a new float WAV. */
   private async applyFilters(
     inputPath: string,
     outputPath: string,
@@ -723,7 +794,7 @@ export class AudioProcessorService {
       ffmpeg(inputPath)
         .audioFilters(filters)
         .output(outputPath)
-        .outputOptions(["-f", "wav"])
+        .outputOptions(["-c:a", "pcm_f32le", "-f", "wav"])
         .on("end", () => resolve())
         .on("error", (err: Error) => reject(err))
         .run();
@@ -892,6 +963,7 @@ export class AudioProcessorService {
             clip.startInSegment,
             clip.endInSegment,
             tmpCut,
+            "pcm_f32le",
           );
 
           const hasPosition =
@@ -925,6 +997,9 @@ export class AudioProcessorService {
         await this.placeClipsOnLane(placed, laneOutput, target);
         laneFiles.push(laneOutput);
         allTmpFiles.push(laneOutput);
+        // Los intermedios son float (el doble que en 16 bits): cada corte se
+        // borra en cuanto su carril está escrito.
+        for (const p of placed) await fs.unlink(p.file).catch(() => {});
       }
 
       if (laneFiles.length === 0) {
@@ -936,6 +1011,7 @@ export class AudioProcessorService {
 
       // Mix lanes together (or just use single lane output)
       await this.mixFiles(laneFiles, tmpOutput);
+      for (const f of laneFiles) await fs.unlink(f).catch(() => {});
       let finalOutput = tmpOutput;
 
       // Only the selected range, when the editor asked for one. Cut before
@@ -948,22 +1024,10 @@ export class AudioProcessorService {
         finalOutput = rangedOutput;
       }
 
-      // Loudness-normalize the final mix so recordings play at a comfortable
-      // level instead of the very quiet raw Securus-line level. Falls back to the
-      // un-normalized mix if normalization throws, so an export never breaks.
-      try {
-        const normalizedOutput = join(tmpdir(), `export-norm-${randomUUID()}.wav`);
-        allTmpFiles.push(normalizedOutput);
-        await this.normalizeLoudness(finalOutput, normalizedOutput);
-        finalOutput = normalizedOutput;
-      } catch (err) {
-        this.logger.warn(
-          `Loudness normalization failed, using un-normalized mix: ${err}`,
-        );
-      }
-
       // Master effects (the editor's Master Effects sheet) run on the mix
       // bus, before loudness normalisation so the level target still holds.
+      // Hasta el 22 dic 2026 corrían después, sobre la mezcla ya normalizada:
+      // un EQ con realce dejaba la salida por encima del objetivo y del techo.
       // The mix runs at its clips' best rate (8 kHz for a phone only
       // project, up to 48 kHz); an EQ band above Nyquist is skipped instead of
       // failing the export.
@@ -977,6 +1041,31 @@ export class AudioProcessorService {
         await this.applyFilters(finalOutput, masteredOutput, masterFilters);
         finalOutput = masteredOutput;
       }
+
+      // Todo lo anterior es float y puede pasar de 0 dBFS. Aquí se mide la
+      // mezcla, se le aplica una sola ganancia hacia -16 LUFS sin pasar de
+      // -1,5 dBTP y se escribe el WAV de 16 bits que se entrega. Si la medida
+      // falla, la exportación no se cae: sale sin ganancia, con el limitador
+      // de red para que el paso a 16 bits no recorte duro.
+      const normalizedOutput = join(tmpdir(), `export-norm-${randomUUID()}.wav`);
+      allTmpFiles.push(normalizedOutput);
+      try {
+        await this.normalizeLoudness(
+          finalOutput,
+          normalizedOutput,
+          target.sampleRate,
+          projectId,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `Loudness normalization failed, using un-normalized mix: project=${projectId} ${err}`,
+        );
+        const limit = Math.pow(10, SAFETY_LIMIT_DBFS / 20).toFixed(4);
+        await this.writePcm16(finalOutput, normalizedOutput, target.sampleRate, [
+          `alimiter=limit=${limit}:attack=5:release=50:level=disabled`,
+        ]);
+      }
+      finalOutput = normalizedOutput;
 
       // Encode to the exporter's format with its metadata and cover. Sin
       // formato elegido, una mezcla de calidad completa sale en AAC 256 kbps

@@ -228,6 +228,108 @@ maybe("audio pipeline with ffmpeg", () => {
     expect(Math.max(...window)).toBeGreaterThan(0.1);
   });
 
+  /** Muestras float de un tramo, mono, a 48 kHz. */
+  function samples(path: string, fromSec: number, lenSec: number): Float32Array {
+    const r = spawnSync("ffmpeg", [
+      "-v", "error", "-ss", String(fromSec), "-t", String(lenSec), "-i", path,
+      "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+    ], { maxBuffer: 64 * 1024 * 1024 });
+    const b = r.stdout as Buffer;
+    return new Float32Array(b.buffer, b.byteOffset, Math.floor(b.length / 4));
+  }
+  const rmsDb = (x: Float32Array) => {
+    let sum = 0;
+    for (const v of x) sum += v * v;
+    return 10 * Math.log10(sum / x.length);
+  };
+  const peak = (x: Float32Array) => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+
+  // Anthony, 22 dic 2026 (proyecto f86f1b8f): con carriles a +9 y +11 dB lo
+  // publicado cambiaba de volumen. Los carriles y la suma se escribían en 16
+  // bits (recorte duro encima de 0 dBFS) y loudnorm en una pasada nivelaba la
+  // mezcla a lo largo del tiempo. Con el código viejo esta prueba falla: la
+  // diferencia entre el tramo fuerte y el suave no queda en 12 dB y la onda
+  // fuerte sale recortada.
+  it("an export whose lanes pass 0 dBFS keeps its dynamics and its waveform", async () => {
+    // 3 s fuertes y 3 s 12 dB más suaves, 440 Hz a 48 kHz.
+    const src = join(dir, "loud-quiet-48k.wav");
+    ff([
+      "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)*if(lt(t\\,3)\\,1\\,0.25):s=48000:d=6",
+      "-c:a", "pcm_s16le", src,
+    ]);
+    const take = await stored(src);
+    const { svc, uploads } = makeService({
+      take: { id: "take", storageBucket: "b", storageKey: take, format: "m4a", durationMs: 6000 },
+    });
+    const logs: string[] = [];
+    (svc as unknown as { logger: { log: (m: string) => void; warn: (m: string) => void } }).logger = {
+      log: (m: string) => logs.push(m),
+      warn: (m: string) => logs.push(`WARN ${m}`),
+    };
+    // Carril 0 con +9,5 dB (pico 1,5) y carril 1 sin ganancia (pico 0,5): en
+    // la suma el pico es 2,0, 6 dB por encima de 0 dBFS.
+    const res = await svc.exportProject(
+      [
+        { segmentId: "take", startInSegment: 0, endInSegment: 6000, order: 0, laneIndex: 0, positionInTimeline: 0, volume: 3 },
+        { segmentId: "take", startInSegment: 0, endInSegment: 6000, order: 0, laneIndex: 1, positionInTimeline: 0, volume: 1 },
+      ],
+      "p-loud",
+      undefined,
+      { format: "wav" },
+    );
+    expect(res).toMatchObject({ sampleRate: 48000, format: "wav" });
+    const file = join(dir, "loud.wav");
+    await fs.writeFile(file, uploads[0].data);
+    expect(probe(file)).toMatchObject({ rate: 48000, codec: "pcm_s16le" });
+
+    const loud = samples(file, 0.5, 2);
+    const quiet = samples(file, 3.5, 2);
+    // Una sola ganancia: la diferencia entre los dos tramos sigue en 12 dB.
+    expect(Math.abs(rmsDb(loud) - rmsDb(quiet) - 12.04)).toBeLessThan(0.3);
+    // Una senoide limpia tiene pico / RMS = raíz de 2; recortada, mucho menos.
+    const crest = peak(loud) / Math.sqrt(10 ** (rmsDb(loud) / 10));
+    expect(crest).toBeGreaterThan(1.38);
+    expect(crest).toBeLessThan(1.45);
+    // Llega a -16 LUFS con el pico bajo el techo (-1,5 dBFS es 0,841).
+    const out = await svc.measureLoudness(file);
+    expect(Math.abs(out.integratedLufs! + 16)).toBeLessThanOrEqual(0.3);
+    expect(out.truePeakDbtp!).toBeLessThanOrEqual(-1.5);
+    // Y el registro dice qué se midió, qué ganancia se aplicó y por qué.
+    const line = logs.find((l) => l.startsWith("Export loudness: project=p-loud"));
+    expect(line).toBeDefined();
+    expect(line).toMatch(/measured_lufs=[+-]?\d+\.\d\d LUFS/);
+    // La mezcla medida conserva su pico de 2,0 (+6 dBFS): ni los carriles ni
+    // la suma se recortaron antes de la ganancia.
+    expect(line).toMatch(/measured_sample_peak=\+(5\.9|6\.[01])\d dBFS/);
+    expect(line).toMatch(/gain=-\d+\.\d\d dB/);
+    expect(line).toContain("reason=target");
+    expect(line).toContain("limited_by_peak=false");
+    expect(line).toContain("safety_limiter=off");
+  });
+
+  it("the master effects run before the level is set, so a boost cannot pass the ceiling", async () => {
+    const src = join(dir, "flat-48k.wav");
+    ff(["-f", "lavfi", "-i", "aevalsrc=0.25*sin(2*PI*1000*t):s=48000:d=3", "-c:a", "pcm_s16le", src]);
+    const take = await stored(src);
+    const { svc, uploads } = makeService({
+      take: { id: "take", storageBucket: "b", storageKey: take, format: "m4a", durationMs: 3000 },
+    });
+    await svc.exportProject(
+      [{ segmentId: "take", startInSegment: 0, endInSegment: 3000, order: 0, laneIndex: 0, positionInTimeline: 0 }],
+      "p-master",
+      // +12 dB en la banda de 1 kHz.
+      { eqGainsDb: [0, 0, 0, 0, 0, 12, 0, 0, 0, 0] } as never,
+      { format: "wav" },
+    );
+    const file = join(dir, "master.wav");
+    await fs.writeFile(file, uploads[0].data);
+    // Antes el EQ iba después de normalizar: la salida quedaba unos 12 dB
+    // por encima del objetivo.
+    const out = await svc.measureLoudness(file);
+    expect(Math.abs(out.integratedLufs! + 16)).toBeLessThanOrEqual(0.3);
+    expect(out.truePeakDbtp!).toBeLessThanOrEqual(-1.5);
+  });
+
   // Derrick Fogle, 12 dic: toda exportación con título o autor de dos
   // palabras devolvía 500 porque fluent-ffmpeg partía "title=The Mirror".
   it.each([
