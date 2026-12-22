@@ -48,7 +48,9 @@ import {
   loudnessFilters,
   parseEbur128Summary,
   planLoudnessGain,
-  SAFETY_LIMIT_DBFS,
+  LimiterMeter,
+  truePeakLimiterFilters,
+  type LimiterReport,
   type LoudnessMeasure,
   type LoudnessPlan,
 } from "./loudness";
@@ -600,29 +602,92 @@ export class AudioProcessorService {
 
   /**
    * Lleva la mezcla a un nivel de escucha cómodo (~-16 LUFS) con UNA ganancia
-   * fija, y escribe el WAV PCM de 16 bits que se entrega.
+   * fija y, si el pico verdadero pasa de -1,5 dBTP, un limitador de pico
+   * verdadero; escribe el WAV PCM de 16 bits que se entrega.
    *
    * La línea de Securus llega muy baja (~-34 LUFS medidos), por eso existe
    * este paso. Hasta el 22 dic 2026 era `loudnorm` en una pasada, que es su
    * modo dinámico: comprimía y movía el nivel a lo largo del tiempo, y una
    * mezcla hecha con cuidado en el editor salía publicada con otra dinámica
-   * (ver loudness.ts). Ahora se mide y se aplica una ganancia que no pasa de
-   * -1,5 dBTP; si eso deja la mezcla por debajo de -16, se queda por debajo.
+   * (ver loudness.ts, con los parámetros del limitador y por qué).
    *
    * Conserva la frecuencia de la mezcla: loudnorm la subía a 192 kHz (un
-   * post de 77 s pesó 29,6 MB, 28 sep 2026); `-ar` queda explícito igual.
+   * post de 77 s pesó 29,6 MB, 28 sep 2026). El limitador sobremuestrea por
+   * dentro y vuelve; `-ar` queda explícito igual.
    */
   private async normalizeLoudness(
     inputPath: string,
     outputPath: string,
-    sampleRate: number,
+    target: { sampleRate: number; channels: 1 | 2 },
     projectId: string,
   ): Promise<LoudnessPlan> {
     const measure = await this.measureLoudness(inputPath);
     const plan = planLoudnessGain(measure);
-    this.logger.log(`Export loudness: project=${projectId} ${describeLoudness(measure, plan)}`);
-    await this.writePcm16(inputPath, outputPath, sampleRate, loudnessFilters(plan));
+    await this.writePcm16(
+      inputPath,
+      outputPath,
+      target.sampleRate,
+      loudnessFilters(plan, target.sampleRate),
+    );
+    let report: LimiterReport | null = null;
+    if (plan.limiter) {
+      report = await this.measureLimiter(inputPath, outputPath, plan.gainDb, target).catch(
+        (err: unknown) => {
+          this.logger.warn(`Limiter report failed: project=${projectId} ${err}`);
+          return null;
+        },
+      );
+    }
+    this.logger.log(
+      `Export loudness: project=${projectId} ${describeLoudness(measure, plan, report)}`,
+    );
     return plan;
+  }
+
+  /**
+   * Cuánto actuó el limitador: la mezcla con la ganancia (antes) y el archivo
+   * escrito (después), juntos en una sola tubería f32 por `amerge`, medidos
+   * por bloques de 100 ms. El limitador compensa su retardo (latency=1), así
+   * que los dos van alineados muestra a muestra.
+   */
+  private async measureLimiter(
+    preGainPath: string,
+    outputPath: string,
+    gainDb: number,
+    target: { sampleRate: number; channels: 1 | 2 },
+  ): Promise<LimiterReport> {
+    const meter = new LimiterMeter(target.channels, target.sampleRate);
+    await new Promise<void>((resolve, reject) => {
+      const proc = spawn(FFMPEG_BIN, [
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-v",
+        "error",
+        "-i",
+        preGainPath,
+        "-i",
+        outputPath,
+        "-filter_complex",
+        `[0:a]volume=${gainDb.toFixed(2)}dB,aformat=sample_fmts=flt[a];` +
+          `[1:a]aformat=sample_fmts=flt[b];[a][b]amerge=inputs=2[m]`,
+        "-map",
+        "[m]",
+        "-f",
+        "f32le",
+        "-",
+      ]);
+      let err = "";
+      proc.stdout.on("data", (d: Buffer) => meter.push(d));
+      proc.stderr.on("data", (d: Buffer) => {
+        if (err.length < 4096) err += d.toString();
+      });
+      proc.on("error", reject);
+      proc.on("close", (code) =>
+        code === 0 ? resolve() : reject(new Error(`limiter meter exit ${code}: ${err.slice(-400)}`)),
+      );
+    });
+    return meter.result();
   }
 
   /** Escribe el WAV PCM de 16 bits final, con los filtros dados (o ninguno). */
@@ -1043,27 +1108,25 @@ export class AudioProcessorService {
       }
 
       // Todo lo anterior es float y puede pasar de 0 dBFS. Aquí se mide la
-      // mezcla, se le aplica una sola ganancia hacia -16 LUFS sin pasar de
-      // -1,5 dBTP y se escribe el WAV de 16 bits que se entrega. Si la medida
-      // falla, la exportación no se cae: sale sin ganancia, con el limitador
-      // de red para que el paso a 16 bits no recorte duro.
+      // mezcla, se le aplica una sola ganancia hacia -16 LUFS, el limitador
+      // de pico verdadero si el pico pasa de -1,5 dBTP, y se escribe el WAV
+      // de 16 bits que se entrega. Si la medida falla, la exportación no se
+      // cae: sale sin ganancia y con el limitador, para que el paso a 16 bits
+      // no recorte duro.
       const normalizedOutput = join(tmpdir(), `export-norm-${randomUUID()}.wav`);
       allTmpFiles.push(normalizedOutput);
       try {
-        await this.normalizeLoudness(
-          finalOutput,
-          normalizedOutput,
-          target.sampleRate,
-          projectId,
-        );
+        await this.normalizeLoudness(finalOutput, normalizedOutput, target, projectId);
       } catch (err) {
         this.logger.warn(
           `Loudness normalization failed, using un-normalized mix: project=${projectId} ${err}`,
         );
-        const limit = Math.pow(10, SAFETY_LIMIT_DBFS / 20).toFixed(4);
-        await this.writePcm16(finalOutput, normalizedOutput, target.sampleRate, [
-          `alimiter=limit=${limit}:attack=5:release=50:level=disabled`,
-        ]);
+        await this.writePcm16(
+          finalOutput,
+          normalizedOutput,
+          target.sampleRate,
+          truePeakLimiterFilters(target.sampleRate),
+        );
       }
       finalOutput = normalizedOutput;
 

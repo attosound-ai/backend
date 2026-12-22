@@ -303,8 +303,65 @@ maybe("audio pipeline with ffmpeg", () => {
     expect(line).toMatch(/measured_sample_peak=\+(5\.9|6\.[01])\d dBFS/);
     expect(line).toMatch(/gain=-\d+\.\d\d dB/);
     expect(line).toContain("reason=target");
-    expect(line).toContain("limited_by_peak=false");
-    expect(line).toContain("safety_limiter=off");
+    // Una senoide tiene poca cresta: a -16 LUFS su pico queda lejos del techo.
+    expect(line).toContain("limiter=off");
+  });
+
+  it("a mix with sharp peaks reaches -16 LUFS: the limiter takes only the peaks and says how much", async () => {
+    // Un tono suave (-23 dBFS RMS) con un golpe de 10 ms a -3 dBFS cada
+    // segundo: mucha cresta. Llevarlo a -16 LUFS deja los golpes muy por
+    // encima del techo; el resto debe quedar con la ganancia fija y nada más.
+    const src = join(dir, "spikes-48k.wav");
+    ff([
+      "-f", "lavfi", "-i",
+      "aevalsrc=0.1*sin(2*PI*440*t)+if(lt(mod(t\\,1)\\,0.01)\\,0.7*sin(2*PI*1000*t)\\,0):s=48000:d=6",
+      "-c:a", "pcm_s16le", src,
+    ]);
+    const { svc, uploads } = makeService({
+      s: { id: "s", storageBucket: "b", storageKey: src, format: "wav", durationMs: 6000 },
+    });
+    const logs: string[] = [];
+    (svc as unknown as { logger: { log: (m: string) => void; warn: (m: string) => void } }).logger = {
+      log: (m: string) => logs.push(m),
+      warn: (m: string) => logs.push(`WARN ${m}`),
+    };
+    await svc.exportProject(
+      [{ segmentId: "s", startInSegment: 0, endInSegment: 6000, order: 0, laneIndex: 0, positionInTimeline: 0 }],
+      "p-spikes",
+      undefined,
+      { format: "wav" },
+    );
+    const file = join(dir, "spikes.wav");
+    await fs.writeFile(file, uploads[0].data);
+    expect(probe(file)).toMatchObject({ rate: 48000, channels: 1, codec: "pcm_s16le" });
+
+    // Aquí los golpes pesan mucho en la sonoridad integrada, así que al
+    // limitarlos la salida queda algo por debajo de -16 (-17,4 medido); en
+    // una mezcla real como f86f1b8f queda a -16,3. No se compensa con otra
+    // vuelta: eso volvería a limitar más.
+    const out = await svc.measureLoudness(file);
+    expect(out.integratedLufs!).toBeLessThanOrEqual(-15.7);
+    expect(out.integratedLufs!).toBeGreaterThanOrEqual(-18);
+    expect(out.truePeakDbtp!).toBeLessThanOrEqual(-1.5);
+
+    const line = logs.find((l) => l.startsWith("Export loudness: project=p-spikes"))!;
+    expect(line).toBeDefined();
+    const gain = Number(/ gain=([+-][\d.]+) dB/.exec(line)![1]);
+    expect(gain).toBeGreaterThan(5);
+    expect(line).toMatch(/limiter=on max_reduction=\d+\.\d\d dB blocks_over_0\.5dB=\d+\.\d\d% \(\d+\/\d+\)/);
+    const maxReduction = Number(/max_reduction=([\d.]+)/.exec(line)![1]);
+    const percent = Number(/blocks_over_0\.5dB=([\d.]+)%/.exec(line)![1]);
+    expect(maxReduction).toBeGreaterThan(3);
+    // Solo los bloques de los golpes (1 de cada 10, más el release).
+    expect(percent).toBeGreaterThan(5);
+    expect(percent).toBeLessThan(25);
+
+    // Entre golpes, el tono sale con la ganancia fija exacta: el limitador
+    // ya soltó y no movió el nivel (sin bombeo).
+    const inRms = rmsDb(samples(src, 1.4, 0.5));
+    for (const at of [1.4, 3.4, 5.4]) {
+      expect(Math.abs(rmsDb(samples(file, at, 0.5)) - (inRms + gain))).toBeLessThan(0.1);
+    }
   });
 
   it("the master effects run before the level is set, so a boost cannot pass the ceiling", async () => {
