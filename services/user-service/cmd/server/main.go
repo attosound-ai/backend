@@ -200,6 +200,8 @@ func main() {
 	users := app.Group("/users")
 	users.Patch("/me/profile", middleware.RequireAuth(jwtMgr), userHandler.UpdateProfile)
 	users.Get("/me/linked-accounts", middleware.RequireAuth(jwtMgr), authHandler.GetLinkedAccounts)
+	// A signed in standard account adds the creator it represents (Dec 2026).
+	users.Post("/me/managed-creator", middleware.RequireAuth(jwtMgr), signupHandler.AddManagedCreator)
 	users.Post("/me/verification/send-otp", middleware.RequireAuth(jwtMgr), verificationHandler.SendVerificationOTP)
 	users.Post("/me/verification/verify", middleware.RequireAuth(jwtMgr), verificationHandler.VerifyOTP)
 	users.Post("/me/push-token", middleware.RequireAuth(jwtMgr), pushTokenHandler.RegisterToken)
