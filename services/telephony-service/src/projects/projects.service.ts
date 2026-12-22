@@ -1,6 +1,6 @@
 import { Injectable, Logger, NotFoundException } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
-import { Repository } from "typeorm";
+import { In, Repository } from "typeorm";
 import {
   rememberedExportPrefs,
   type ExportOptions,
@@ -13,7 +13,7 @@ import { AudioSegment } from "../entities/audio-segment.entity";
 import { AudioStorageService } from "../media/audio-storage.service";
 import { AudioProcessorService } from "./audio-processor.service";
 import { AnalyticsService } from "../analytics/analytics.service";
-import { ProjectAccessService } from "./project-access";
+import { ProjectAccessService, importProjectIdFromKey } from "./project-access";
 import { containerMime } from "./audio-format";
 import {
   HIGHEST_LANE_SQL,
@@ -55,6 +55,21 @@ import { promises as fs } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
+
+/**
+ * A segment younger than this is never detached by a timeline save.
+ *
+ * Dec 22 2026 (project f86f1b8f): a take was imported at 01:29:15 and within
+ * 3 s two timeline saves arrived out of order. The older one, written before
+ * the app knew about the take, carried no clip for it, so the save detached
+ * the brand new segment (projectId null). The next save put the clip back,
+ * but the segment stayed detached, getProjectById no longer returned it and
+ * the clip played silent for good. A save that does not mention a take that
+ * fresh is far more likely stale than a real delete; a real delete is caught
+ * by the first save after the window, and until then the segment only sits
+ * in the project unused.
+ */
+export const DETACH_MIN_AGE_MS = 10 * 60 * 1000;
 
 /**
  * The project pipeline's audio contract (since Nov 12 2026, see audio-format):
@@ -159,10 +174,28 @@ export class ProjectsService {
   }> {
     const project = await this.access.requireProject(projectId, userId);
 
-    const segments = await this.segmentRepo.find({
+    const clips = await this.clipRepo.find({
+      where: { projectId },
+      order: { order: "ASC" },
+    });
+
+    const attached = await this.segmentRepo.find({
       where: { projectId },
       order: { createdAt: "ASC" },
     });
+    // Projects already damaged by a stale save (see DETACH_MIN_AGE_MS): a clip
+    // still points at a take uploaded under this project but the segment was
+    // detached. Hand it back and reattach it, so the clip sounds without
+    // waiting for the next save.
+    const known = new Set(attached.map((s) => s.id));
+    const reattached = await this.reattachUploadedSegments(
+      projectId,
+      referencedSegmentIds(clips).filter((id) => !known.has(id)),
+      "open",
+    );
+    const segments = [...attached, ...reattached].sort(
+      (a, b) => ageKey(a.createdAt) - ageKey(b.createdAt),
+    );
 
     const segmentsWithUrls = await Promise.all(
       segments.map(async (seg) => ({
@@ -173,11 +206,6 @@ export class ProjectsService {
         ),
       })),
     );
-
-    const clips = await this.clipRepo.find({
-      where: { projectId },
-      order: { order: "ASC" },
-    });
 
     return { project, segments: segmentsWithUrls, clips };
   }
@@ -402,27 +430,31 @@ export class ProjectsService {
 
     const saved = await this.clipRepo.save(entities);
 
-    // Clean up orphaned segments: segments in this project with no remaining clips
     // A clip references TWO segments once effects are applied: `segmentId`
     // (the render it plays) and `sourceSegmentId` (the dry original it can be
     // reverted to / re-rendered from). Detaching the original here broke
     // "Remove effects" on the very next autosave.
-    const referencedSegmentIds = [
-      ...new Set(
-        clips.flatMap((c) =>
-          [c.segmentId, c.sourceSegmentId].filter(
-            (id): id is string => typeof id === "string" && id.length > 0,
-          ),
-        ),
-      ),
-    ];
+    const referenced = referencedSegmentIds(clips);
+
+    // Heal first: a referenced take uploaded under this project that an
+    // earlier (stale) save detached comes back. Every id was just checked
+    // reachable by the caller above, and only segments whose storage folder
+    // is this very project and that sit in no project are touched.
+    await this.reattachUploadedSegments(projectId, referenced, "save");
+
+    // Clean up orphaned segments: segments in this project with no remaining
+    // clips, except the young ones (see DETACH_MIN_AGE_MS).
+    const referencedSet = new Set(referenced);
     const allSegments = await this.segmentRepo.find({
       where: { projectId },
-      select: ["id"],
+      select: ["id", "createdAt"],
     });
-    const orphanedIds = allSegments
-      .filter((s) => !referencedSegmentIds.includes(s.id))
+    const now = Date.now();
+    const unreferenced = allSegments.filter((s) => !referencedSet.has(s.id));
+    const orphanedIds = unreferenced
+      .filter((s) => !isYoung(s.createdAt, now))
       .map((s) => s.id);
+    const keptYoung = unreferenced.length - orphanedIds.length;
 
     if (orphanedIds.length > 0) {
       await this.segmentRepo
@@ -435,11 +467,48 @@ export class ProjectsService {
         `Orphaned segments detached: project=${projectId} count=${orphanedIds.length}`,
       );
     }
+    if (keptYoung > 0) {
+      this.logger.log(
+        `Young segments kept: project=${projectId} count=${keptYoung}`,
+      );
+    }
 
     this.logger.log(
       `Timeline saved: project=${projectId} clips=${saved.length}`,
     );
     return saved;
+  }
+
+  /**
+   * Of the given segment ids, reattaches to `projectId` the ones that sit in
+   * no project and whose storage key says they were uploaded under this very
+   * project (`imports/<date>/<projectId>/...`). Never touches a segment in
+   * another project or uploaded under another project. Idempotent. Returns
+   * the reattached rows, already showing the new projectId.
+   */
+  private async reattachUploadedSegments(
+    projectId: string,
+    segmentIds: string[],
+    trigger: "save" | "open",
+  ): Promise<AudioSegment[]> {
+    if (segmentIds.length === 0) return [];
+    const rows = await this.segmentRepo.find({
+      where: { id: In(segmentIds) },
+    });
+    const healable = rows.filter(
+      (s) =>
+        (s.projectId === null || s.projectId === undefined) &&
+        importProjectIdFromKey(s.storageKey) === projectId,
+    );
+    if (healable.length === 0) return [];
+    await this.segmentRepo.update(
+      { id: In(healable.map((s) => s.id)) },
+      { projectId },
+    );
+    this.logger.log(
+      `Segments reattached: project=${projectId} count=${healable.length} trigger=${trigger} ids=${healable.map((s) => s.id).join(",")}`,
+    );
+    return healable.map((s) => ({ ...s, projectId }) as AudioSegment);
   }
 
   async getWaveformData(
@@ -727,4 +796,31 @@ export class ProjectsService {
       await fs.unlink(tmpInput).catch(() => {});
     }
   }
+}
+
+/** Every segment id the clips point at: the played render and the dry source. */
+function referencedSegmentIds(
+  clips: { segmentId?: string | null; sourceSegmentId?: string | null }[],
+): string[] {
+  return [
+    ...new Set(
+      clips.flatMap((c) =>
+        [c.segmentId, c.sourceSegmentId].filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        ),
+      ),
+    ),
+  ];
+}
+
+/** Sort key for createdAt; a missing date sorts first. */
+function ageKey(createdAt: Date | string | null | undefined): number {
+  const t = createdAt ? new Date(createdAt).getTime() : NaN;
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** True when the segment was created less than DETACH_MIN_AGE_MS ago. An unknown date counts as old. */
+function isYoung(createdAt: Date | string | null | undefined, now: number): boolean {
+  const t = createdAt ? new Date(createdAt).getTime() : NaN;
+  return Number.isFinite(t) && now - t < DETACH_MIN_AGE_MS;
 }
