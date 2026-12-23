@@ -67,7 +67,8 @@ defmodule ChatService.Auth.JWTTest do
 
     test "rejects a token whose alg header is not HS256 (algorithm confusion)" do
       # Manually craft a token with alg=none and no signature.
-      header = %{"alg" => "none", "typ" => "JWT"} |> Jason.encode!() |> Base.url_encode64(padding: false)
+      header =
+        %{"alg" => "none", "typ" => "JWT"} |> Jason.encode!() |> Base.url_encode64(padding: false)
 
       payload =
         %{"sub" => "166", "iss" => @issuer, "exp" => now() + 3600}

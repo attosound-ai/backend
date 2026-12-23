@@ -57,8 +57,17 @@ defmodule ChatService.Messages.ThreadInbox do
           last_reply_sender_id: sender_id
         }
 
-        upsert_row(sender_id, thread_id, Map.merge(row, %{participant_id: other_id, participant_name: other_name}))
-        upsert_row(other_id, thread_id, Map.merge(row, %{participant_id: sender_id, participant_name: sender_name}))
+        upsert_row(
+          sender_id,
+          thread_id,
+          Map.merge(row, %{participant_id: other_id, participant_name: other_name})
+        )
+
+        upsert_row(
+          other_id,
+          thread_id,
+          Map.merge(row, %{participant_id: sender_id, participant_name: sender_name})
+        )
 
         # Replying follows the thread, as in Slack. The reader's own reply is
         # never unread, so the sender's read mark moves with it.
@@ -67,7 +76,10 @@ defmodule ChatService.Messages.ThreadInbox do
         :ok
 
       {:error, reason} ->
-        Logger.error("Thread inbox: conversation #{conversation_id} not found: #{inspect(reason)}")
+        Logger.error(
+          "Thread inbox: conversation #{conversation_id} not found: #{inspect(reason)}"
+        )
+
         :ok
     end
   end
@@ -137,7 +149,9 @@ defmodule ChatService.Messages.ThreadInbox do
     with {:ok, rows} <- Repo.execute_prepared(query, %{"user_id" => {"text", to_string(user_id)}}) do
       rows
       |> Enum.to_list()
-      |> Enum.filter(fn row -> to_string(row["conversation_id"]) == to_string(conversation_id) end)
+      |> Enum.filter(fn row ->
+        to_string(row["conversation_id"]) == to_string(conversation_id)
+      end)
       |> Enum.each(fn row ->
         Repo.execute_prepared(
           "DELETE FROM threads_by_user WHERE user_id = ? AND thread_id = ?",
@@ -160,7 +174,8 @@ defmodule ChatService.Messages.ThreadInbox do
   # Private ------------------------------------------------------------------
 
   defp count_replies(conversation_id, thread_id) do
-    query = "SELECT COUNT(*) AS count FROM thread_messages WHERE conversation_id = ? AND thread_id = ?"
+    query =
+      "SELECT COUNT(*) AS count FROM thread_messages WHERE conversation_id = ? AND thread_id = ?"
 
     params = %{
       "conversation_id" => {"uuid", to_string(conversation_id)},

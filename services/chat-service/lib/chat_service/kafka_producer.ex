@@ -61,7 +61,7 @@ defmodule ChatService.KafkaProducer do
   end
 
   @impl true
-  def handle_cast({:produce, topic, key, value}, %{connected: false} = state) do
+  def handle_cast({:produce, topic, _key, _value}, %{connected: false} = state) do
     Logger.warning("Kafka not connected, dropping message for topic #{topic}")
     {:noreply, state}
   end

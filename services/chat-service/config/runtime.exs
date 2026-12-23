@@ -37,7 +37,10 @@ if config_env() == :prod do
   config :chat_service, ChatService.Auth.JWT, secret: jwt_secret
 
   config :chat_service, ChatServiceWeb.Endpoint,
-    http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}, port: String.to_integer(System.get_env("PORT") || "4000")],
+    http: [
+      ip: {0, 0, 0, 0, 0, 0, 0, 0},
+      port: String.to_integer(System.get_env("PORT") || "4000")
+    ],
     secret_key_base: secret_key_base,
     check_origin: false,
     server: true
@@ -47,6 +50,7 @@ if config_env() == :prod do
     |> String.split(",")
     |> Enum.map(fn node_str ->
       node_str = String.trim(node_str)
+
       case String.split(node_str, ":") do
         [host, port] -> "#{host}:#{port}"
         [host] -> "#{host}:9042"

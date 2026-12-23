@@ -388,32 +388,6 @@ defmodule ChatService.Messages.MessageService do
     end
   end
 
-  defp verify_sender(message_id, conversation_id, sender_id) do
-    query = """
-    SELECT sender_id FROM messages
-    WHERE conversation_id = ? AND message_id = ?
-    """
-
-    params = %{
-      "conversation_id" => {"uuid", conversation_id},
-      "message_id" => {"timeuuid", message_id}
-    }
-
-    case Repo.execute_prepared(query, params) do
-      {:ok, result} ->
-        row = result |> Enum.to_list() |> List.first()
-
-        cond do
-          is_nil(row) -> {:error, :not_found}
-          to_string(row["sender_id"]) != sender_id -> {:error, :forbidden}
-          true -> :ok
-        end
-
-      {:error, _} ->
-        {:error, :query_failed}
-    end
-  end
-
   defp broadcast_event(conversation_id, event, payload) do
     Phoenix.PubSub.broadcast(
       ChatService.PubSub,
@@ -453,7 +427,7 @@ defmodule ChatService.Messages.MessageService do
     )
   end
 
-  defp publish_kafka_event(%Message{} = message, recipient_id \\ nil) do
+  defp publish_kafka_event(%Message{} = message, recipient_id) do
     event = %{
       event: "message.sent",
       data: message_sent_data(message, recipient_id),

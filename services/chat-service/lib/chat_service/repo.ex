@@ -31,10 +31,10 @@ defmodule ChatService.Repo do
     end)
   end
 
+  defp strip_type_annotations(params), do: params
+
   defp normalize_key(key) when key in @reserved_names, do: "[#{key}]"
   defp normalize_key(key), do: key
-
-  defp strip_type_annotations(params), do: params
 
   @doc """
   Execute a simple (non-prepared) CQL query.

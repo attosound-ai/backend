@@ -90,7 +90,13 @@ defmodule ChatService.Conversations.ConversationService do
     ALLOW FILTERING
     """
 
-    update_conversation_for_participants(conversation_id, sender_id, content, timestamp, find_query)
+    update_conversation_for_participants(
+      conversation_id,
+      sender_id,
+      content,
+      timestamp,
+      find_query
+    )
   end
 
   @doc """
@@ -122,7 +128,12 @@ defmodule ChatService.Conversations.ConversationService do
           {user_id, participant_row} ->
             preview = preview_for.(user_id)
 
-            case write_last_message(user_id, participant_row["updated_at"], conversation_id, preview) do
+            case write_last_message(
+                   user_id,
+                   participant_row["updated_at"],
+                   conversation_id,
+                   preview
+                 ) do
               :ok -> [{user_id, preview}]
               :error -> []
             end
@@ -405,7 +416,13 @@ defmodule ChatService.Conversations.ConversationService do
     end
   end
 
-  defp update_conversation_for_participants(conversation_id, sender_id, content, timestamp, _find_query) do
+  defp update_conversation_for_participants(
+         conversation_id,
+         sender_id,
+         content,
+         timestamp,
+         _find_query
+       ) do
     # We need to find all conversation entries referencing this conversation_id
     # for both the sender and recipient, then update them.
     # Since Cassandra's partition key is user_id, we need to know both user IDs.
@@ -439,7 +456,8 @@ defmodule ChatService.Conversations.ConversationService do
             content,
             timestamp,
             sender_row["updated_at"],
-            0,  # Sender's unread stays at current or 0
+            # Sender's unread stays at current or 0
+            0,
             sender_row["cleared_at"]
           )
 
@@ -489,7 +507,17 @@ defmodule ChatService.Conversations.ConversationService do
     end
   end
 
-  defp update_single_conversation(user_id, conversation_id, participant_id, participant_name, content, timestamp, old_updated_at, unread_count, cleared_at) do
+  defp update_single_conversation(
+         user_id,
+         conversation_id,
+         participant_id,
+         participant_name,
+         content,
+         timestamp,
+         old_updated_at,
+         unread_count,
+         cleared_at
+       ) do
     # Delete old entry (since updated_at is part of the clustering key)
     if old_updated_at do
       delete_query = """

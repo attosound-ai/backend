@@ -14,9 +14,7 @@ defmodule ChatServiceWeb.ConversationView do
     }
   end
 
-  @doc """
-  Render a single conversation.
-  """
+  # Render a single conversation.
   def render("show.json", %{conversation: conversation}) do
     %{
       success: true,

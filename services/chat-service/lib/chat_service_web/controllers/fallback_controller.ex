@@ -2,7 +2,7 @@ defmodule ChatServiceWeb.FallbackController do
   @moduledoc """
   Translates controller action results into valid Plug.Conn responses.
   """
-  use Phoenix.Controller
+  use Phoenix.Controller, formats: [:json]
 
   def call(conn, {:error, :not_found}) do
     conn

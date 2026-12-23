@@ -46,7 +46,11 @@ defmodule ChatServiceWeb.ConversationController do
       |> put_status(400)
       |> json(%{success: false, data: nil, error: "Missing participantId"})
     else
-      case ConversationService.get_or_create_conversation(user_id, participant_id, participant_name) do
+      case ConversationService.get_or_create_conversation(
+             user_id,
+             participant_id,
+             participant_name
+           ) do
         {:ok, conversation_id} ->
           conn
           |> put_status(201)

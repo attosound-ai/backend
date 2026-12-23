@@ -73,7 +73,10 @@ defmodule Mix.Tasks.Chat.CleanupOrphans do
 
         cond do
           reached_max?(acc) ->
-            Logger.warning("cleanup_orphans: hit --max=#{acc.max}; cursor saved, rerun with --resume")
+            Logger.warning(
+              "cleanup_orphans: hit --max=#{acc.max}; cursor saved, rerun with --resume"
+            )
+
             acc
 
           next != nil ->
@@ -90,17 +93,22 @@ defmodule Mix.Tasks.Chat.CleanupOrphans do
           extra: %{reason: inspect(reason)}
         )
 
-        Logger.error("cleanup_orphans: scan page failed: #{inspect(reason)} — cursor preserved, rerun with --resume")
+        Logger.error(
+          "cleanup_orphans: scan page failed: #{inspect(reason)} — cursor preserved, rerun with --resume"
+        )
+
         Map.update!(acc, :errors, &(&1 + 1))
     end
   end
 
   defp process_row(row, live, acc) do
     owner = to_string(row["user_id"])
-    other = case row["participant_id"] do
-      nil -> nil
-      p -> to_string(p)
-    end
+
+    other =
+      case row["participant_id"] do
+        nil -> nil
+        p -> to_string(p)
+      end
 
     acc = Map.update!(acc, :scanned, &(&1 + 1))
 
@@ -143,7 +151,10 @@ defmodule Mix.Tasks.Chat.CleanupOrphans do
     else
       case AccountDeletion.delete_conversation_content(conv_id) do
         {:ok, n} ->
-          Audit.log(:orphan_conversation_content, %{conversation_id: conv_id, reactions_deleted: n})
+          Audit.log(:orphan_conversation_content, %{
+            conversation_id: conv_id,
+            reactions_deleted: n
+          })
 
           acc
           |> Map.update!(:content_deleted, &(&1 + 1))

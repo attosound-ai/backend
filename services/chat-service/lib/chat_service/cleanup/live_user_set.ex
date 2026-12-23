@@ -60,11 +60,14 @@ defmodule ChatService.Cleanup.LiveUserSet do
 
     {user, pass} =
       case uri.userinfo do
-        nil -> {nil, nil}
-        ui -> case String.split(ui, ":", parts: 2) do
-                [u, p] -> {u, p}
-                [u] -> {u, nil}
-              end
+        nil ->
+          {nil, nil}
+
+        ui ->
+          case String.split(ui, ":", parts: 2) do
+            [u, p] -> {u, p}
+            [u] -> {u, nil}
+          end
       end
 
     [

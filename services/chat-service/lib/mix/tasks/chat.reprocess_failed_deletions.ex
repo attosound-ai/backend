@@ -32,7 +32,10 @@ defmodule Mix.Tasks.Chat.ReprocessFailedDeletions do
         Audit.log(:reprocess_failed_deletions_summary, acc)
 
       {:error, reason} ->
-        Logger.error("reprocess_failed_deletions: cannot read failed_deletions: #{inspect(reason)}")
+        Logger.error(
+          "reprocess_failed_deletions: cannot read failed_deletions: #{inspect(reason)}"
+        )
+
         Sentry.capture_message("reprocess_failed_deletions read failed",
           level: :error,
           extra: %{reason: inspect(reason)}

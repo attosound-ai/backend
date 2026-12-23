@@ -53,9 +53,7 @@ defmodule ChatService.KafkaConsumer do
         {:noreply, %{state | connected: true}}
 
       {:error, reason} ->
-        Logger.warning(
-          "Kafka consumer connection failed: #{inspect(reason)}. Retrying in 5s..."
-        )
+        Logger.warning("Kafka consumer connection failed: #{inspect(reason)}. Retrying in 5s...")
 
         Process.send_after(self(), :connect, 5_000)
         {:noreply, %{state | connected: false}}
@@ -121,7 +119,10 @@ defmodule ChatService.KafkaConsumer.MessageHandler do
   require Logger
   require Record
 
-  Record.defrecord(:kafka_message, Record.extract(:kafka_message, from_lib: "brod/include/brod.hrl"))
+  Record.defrecord(
+    :kafka_message,
+    Record.extract(:kafka_message, from_lib: "brod/include/brod.hrl")
+  )
 
   @impl true
   def init(_group_id, _init_data) do
@@ -263,7 +264,9 @@ defmodule ChatService.KafkaConsumer.MessageHandler do
   end
 
   defp send_to_dlq(user_id, reason, partial) do
-    Logger.error("user.deleted cascade failed for #{user_id}: #{inspect(reason)} — routing to DLQ")
+    Logger.error(
+      "user.deleted cascade failed for #{user_id}: #{inspect(reason)} — routing to DLQ"
+    )
 
     ChatService.KafkaProducer.produce("user.deleted.dlq", user_id, %{
       "userId" => user_id,

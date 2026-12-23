@@ -107,9 +107,7 @@ defmodule ChatService.Reactions.ReactionService do
         :ok
 
       {:error, reason} ->
-        Logger.error(
-          "Failed to cascade-delete reactions for #{message_id}: #{inspect(reason)}"
-        )
+        Logger.error("Failed to cascade-delete reactions for #{message_id}: #{inspect(reason)}")
 
         :ok
     end

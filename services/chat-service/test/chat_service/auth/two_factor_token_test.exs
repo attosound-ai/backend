@@ -10,7 +10,10 @@ defmodule ChatService.Auth.TwoFactorTokenTest do
     secret = Application.fetch_env!(:chat_service, ChatService.Auth.JWT)[:secret]
     signer = Joken.Signer.create("HS256", secret)
     now = System.system_time(:second)
-    {:ok, token, _} = Joken.encode_and_sign(Map.merge(%{"iat" => now, "exp" => now + 300}, claims), signer)
+
+    {:ok, token, _} =
+      Joken.encode_and_sign(Map.merge(%{"iat" => now, "exp" => now + 300}, claims), signer)
+
     token
   end
 
@@ -26,12 +29,18 @@ defmodule ChatService.Auth.TwoFactorTokenTest do
   test "a 2fa_pending scope is refused even with the session issuer" do
     assert {:error, _} =
              JWT.verify_user_token(
-               sign(%{"sub" => "281", "iss" => "atto-sound-user-service", "scope" => "2fa_pending"})
+               sign(%{
+                 "sub" => "281",
+                 "iss" => "atto-sound-user-service",
+                 "scope" => "2fa_pending"
+               })
              )
   end
 
   test "a session token still works" do
     assert {:ok, "281"} =
-             JWT.verify_user_token(sign(%{"sub" => "281", "iss" => "atto-sound-user-service", "scope" => "user"}))
+             JWT.verify_user_token(
+               sign(%{"sub" => "281", "iss" => "atto-sound-user-service", "scope" => "user"})
+             )
   end
 end

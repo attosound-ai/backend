@@ -7,15 +7,22 @@ defmodule ChatServiceWeb.MessageView do
   @doc """
   Render a list of messages with pagination metadata.
   """
-  def render("index.json", %{messages: messages, reactions: reactions_map, next_cursor: next_cursor, has_more: has_more}) do
+  def render("index.json", %{
+        messages: messages,
+        reactions: reactions_map,
+        next_cursor: next_cursor,
+        has_more: has_more
+      }) do
     %{
       success: true,
       data: %{
-        messages: Enum.map(messages, fn msg ->
-          reactions = Map.get(reactions_map, msg.message_id, [])
-          render_message(msg)
-          |> Map.put(:reactions, Enum.map(reactions, &Reaction.to_map/1))
-        end),
+        messages:
+          Enum.map(messages, fn msg ->
+            reactions = Map.get(reactions_map, msg.message_id, [])
+
+            render_message(msg)
+            |> Map.put(:reactions, Enum.map(reactions, &Reaction.to_map/1))
+          end),
         pagination: %{
           next_cursor: next_cursor,
           has_more: has_more
@@ -40,9 +47,7 @@ defmodule ChatServiceWeb.MessageView do
     }
   end
 
-  @doc """
-  Render a single message.
-  """
+  # Render a single message.
   def render("show.json", %{message: message}) do
     %{
       success: true,
