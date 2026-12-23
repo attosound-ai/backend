@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"strconv"
 
 	"github.com/atto-sound/user-service/internal/middleware"
@@ -275,14 +276,11 @@ func (h *SignupHandler) Abandon(c *fiber.Ctx) error {
 
 // AddManagedCreator handles POST /users/me/managed-creator (full session
 // token). A signed in standard account adds the creator it represents; see
-// services/managed_creator.go for why this is not a signup step.
+// services/managed_creator.go for why this is not a signup step. 201 with the
+// new creator, 200 when the same request already made it (replayed: true).
 func (h *SignupHandler) AddManagedCreator(c *fiber.Ctx) error {
-	claims, ok := c.Locals("claims").(*middleware.JWTClaims)
-	if !ok || claims == nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(models.APIResponse{Success: false, Error: "unauthorized"})
-	}
-	callerID, err := strconv.ParseUint(claims.UserID, 10, 64)
-	if err != nil {
+	callerID, ok := callerIDFromClaims(c)
+	if !ok {
 		return c.Status(fiber.StatusUnauthorized).JSON(models.APIResponse{Success: false, Error: "unauthorized"})
 	}
 	var req services.AddManagedCreatorRequest
@@ -291,15 +289,71 @@ func (h *SignupHandler) AddManagedCreator(c *fiber.Ctx) error {
 	}
 	result, err := h.svc.AddManagedCreator(c.Context(), callerID, &req)
 	if err != nil {
-		switch {
-		case errors.Is(err, services.ErrCannotAddCreator):
-			return c.Status(fiber.StatusForbidden).JSON(models.APIResponse{Success: false, Error: err.Error()})
-		case errors.Is(err, services.ErrAccountNotFound):
-			return c.Status(fiber.StatusNotFound).JSON(models.APIResponse{Success: false, Error: err.Error()})
-		}
-		return mapSignupErr(c, err)
+		return mapManagedCreatorErr(c, callerID, err)
 	}
-	return c.Status(fiber.StatusCreated).JSON(models.APIResponse{Success: true, Data: result})
+	status := fiber.StatusCreated
+	if result.Replayed {
+		status = fiber.StatusOK
+	}
+	return c.Status(status).JSON(models.APIResponse{Success: true, Data: result})
+}
+
+// CheckManagedCreator handles POST /users/me/managed-creator/check: the same
+// body, only the inmate number and state required. 200 when the account may
+// add that creator, else the same errors as AddManagedCreator.
+func (h *SignupHandler) CheckManagedCreator(c *fiber.Ctx) error {
+	callerID, ok := callerIDFromClaims(c)
+	if !ok {
+		return c.Status(fiber.StatusUnauthorized).JSON(models.APIResponse{Success: false, Error: "unauthorized"})
+	}
+	var req services.AddManagedCreatorRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(models.APIResponse{Success: false, Error: "invalid request body"})
+	}
+	if err := h.svc.CheckManagedCreator(c.Context(), callerID, &req); err != nil {
+		return mapManagedCreatorErr(c, callerID, err)
+	}
+	return c.Status(fiber.StatusOK).JSON(models.APIResponse{Success: true})
+}
+
+func callerIDFromClaims(c *fiber.Ctx) (uint64, bool) {
+	claims, ok := c.Locals("claims").(*middleware.JWTClaims)
+	if !ok || claims == nil {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(claims.UserID, 10, 64)
+	return id, err == nil
+}
+
+// mapManagedCreatorErr answers every refusal with a stable code the app keys
+// its message on. The texts never carry what the person typed.
+func mapManagedCreatorErr(c *fiber.Ctx, callerID uint64, err error) error {
+	respond := func(status int, code string) error {
+		log.Printf("[MANAGED_CREATOR] account %d refused %d %s", callerID, status, code)
+		return c.Status(status).JSON(models.APIResponse{Success: false, Error: err.Error(), Code: code})
+	}
+	switch {
+	case errors.Is(err, services.ErrCannotAddCreator):
+		return respond(fiber.StatusForbidden, services.CannotAddCreatorCode)
+	case errors.Is(err, services.ErrAccountNotFound):
+		return respond(fiber.StatusNotFound, "ACCOUNT_NOT_FOUND")
+	case errors.Is(err, services.ErrInmateNumberTaken):
+		return respond(fiber.StatusConflict, services.InmateNumberTakenCode)
+	case errors.Is(err, services.ErrCreatorAlreadyAdded):
+		return respond(fiber.StatusConflict, services.CreatorAlreadyAddedCode)
+	case errors.Is(err, services.ErrUsernameTaken):
+		return respond(fiber.StatusConflict, services.UsernameTakenCode)
+	case errors.Is(err, services.ErrCreatorEmailTaken):
+		return respond(fiber.StatusConflict, services.CreatorEmailTakenCode)
+	case errors.Is(err, services.ErrCreatorPhoneTaken):
+		return respond(fiber.StatusConflict, services.CreatorPhoneTakenCode)
+	case errors.Is(err, services.ErrInvalidField):
+		return respond(fiber.StatusBadRequest, services.InvalidFieldCode)
+	case errors.Is(err, services.ErrMissingRequired):
+		return respond(fiber.StatusBadRequest, services.MissingRequiredCode)
+	}
+	log.Printf("[MANAGED_CREATOR] account %d failed: %v", callerID, err)
+	return c.Status(fiber.StatusInternalServerError).JSON(models.APIResponse{Success: false, Error: "could not add the creator, try again"})
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

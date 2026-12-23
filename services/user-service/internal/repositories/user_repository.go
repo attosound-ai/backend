@@ -451,6 +451,12 @@ func (r *UserRepository) CreateRepresentativeWithManagedCreator(
 // fields, may be empty) land on the existing row and the creator is created
 // with representative_id = rep.ID. Either both land or neither does, the same
 // rule as CreateRepresentativeWithManagedCreator for a brand new signup.
+//
+// lockKey serializes every attach for the same inmate number (a transaction
+// scoped advisory lock), and guard runs under that lock with a repository on
+// the transaction: a double tap, or a retry after a dropped answer, finds the
+// creator the first request made instead of making a second one (Dec 2026).
+// A guard error aborts the transaction and comes back wrapped.
 func (r *UserRepository) AttachManagedCreator(
 	repID uint64,
 	repUpdates map[string]interface{},
@@ -458,9 +464,21 @@ func (r *UserRepository) AttachManagedCreator(
 	creatorPasswordHash string,
 	inmateNumber, inmateState string,
 	consentToRecording bool,
+	lockKey string,
+	guard func(tx *UserRepository) error,
 ) (*models.User, error) {
 	var creator *models.User
 	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if lockKey != "" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", lockKey).Error; err != nil {
+				return err
+			}
+		}
+		if guard != nil {
+			if err := guard(&UserRepository{db: tx}); err != nil {
+				return err
+			}
+		}
 		if len(repUpdates) > 0 {
 			if err := tx.Model(&models.User{}).Where("id = ?", repID).Updates(repUpdates).Error; err != nil {
 				return err
@@ -482,6 +500,20 @@ func (r *UserRepository) AttachManagedCreator(
 		return nil, fmt.Errorf("failed to attach managed creator: %w", err)
 	}
 	return creator, nil
+}
+
+// FindByCreatorEmail finds an account whose creator contact email is email
+// (lower case), or nil.
+func (r *UserRepository) FindByCreatorEmail(email string) (*models.User, error) {
+	var user models.User
+	err := r.db.Where("lower(creator_email) = ?", email).First(&user).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &user, nil
 }
 
 // GetLinkedAccountIDs returns the full set of user IDs in the account group
