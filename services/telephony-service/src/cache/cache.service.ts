@@ -89,6 +89,21 @@ export class CacheService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Take a lock shared by every replica (SET NX EX). True when this caller
+   * holds it. Without Redis it answers true: the callers that use it tolerate
+   * a duplicate run, and running twice beats not running at all.
+   */
+  async acquireLock(key: string, ttlSeconds: number): Promise<boolean> {
+    if (!this.connected) return true;
+    try {
+      const ok = await this.client.set(key, String(process.pid), "EX", ttlSeconds, "NX");
+      return ok === "OK";
+    } catch {
+      return true;
+    }
+  }
+
   /** Add ±10% jitter to a TTL to prevent thundering herd. */
   jitterTtl(baseTtl: number): number {
     const jitter = baseTtl * 0.1;

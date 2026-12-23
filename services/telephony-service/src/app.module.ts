@@ -17,6 +17,7 @@ import { ProjectsModule } from "./projects/projects.module";
 import { CacheModule } from "./cache/cache.module";
 import { OutboxModule } from "./outbox/outbox.module";
 import { AnalyticsModule } from "./analytics/analytics.module";
+import { BillingModule } from "./billing/billing.module";
 import { SignupScopeMiddleware } from "./common/signup-scope.middleware";
 import { JwtUserIdMiddleware } from "./common/jwt-user-id.middleware";
 
@@ -37,6 +38,7 @@ import { JwtUserIdMiddleware } from "./common/jwt-user-id.middleware";
     OutboxModule,
     NumbersModule,
     ProjectsModule,
+    BillingModule,
   ],
 })
 export class AppModule implements NestModule {

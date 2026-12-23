@@ -118,6 +118,18 @@ export class TwilioNumberService {
     return { balance: Number(b.balance), currency: b.currency };
   }
 
+  /**
+   * Twilio's status for the main account: "active", "suspended" or "closed".
+   * Read by the hourly balance watch (Dec 21 2026: suspended 02:27 to 20:14 UTC).
+   */
+  async accountStatus(): Promise<string> {
+    const a = await this.withRetry(
+      () => this.twilioClient.api.v2010.account.fetch(),
+      "accountStatus",
+    );
+    return String(a.status);
+  }
+
   /** Monthly price of a local number in `country`, null when Twilio has none. */
   async localMonthlyPrice(country = "US"): Promise<{ price: number; currency: string } | null> {
     const c = await this.withRetry(
