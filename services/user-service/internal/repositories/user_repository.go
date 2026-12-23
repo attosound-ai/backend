@@ -507,6 +507,13 @@ func (r *UserRepository) CreateUserWithCredentials(user *models.User, creds *mod
 
 // UpsertPushToken creates or updates a push token for a specific user.
 // Does NOT affect other users' mappings for the same token.
+//
+// One statement, INSERT ... ON CONFLICT (user_id, token) DO UPDATE, so two
+// registrations of the same pair at once both succeed. It was a SELECT then
+// an INSERT (FirstOrCreate): the app sends the same pair twice in the same
+// 20 ms at launch, both SELECTs found nothing, and the second INSERT failed on
+// idx_user_token, a 500 "failed to register push token" (6 times from Nov 26
+// to Dec 23 2026: accounts 278, 198, 325, 331, 193 and QA 334).
 func (r *UserRepository) UpsertPushToken(userID uint64, token, deviceID, platform string) error {
 	pt := models.PushToken{
 		UserID:   userID,
@@ -515,7 +522,10 @@ func (r *UserRepository) UpsertPushToken(userID uint64, token, deviceID, platfor
 		Platform: platform,
 		IsActive: true,
 	}
-	return r.db.Where("user_id = ? AND token = ?", userID, token).Assign(pt).FirstOrCreate(&pt).Error
+	return r.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "user_id"}, {Name: "token"}},
+		DoUpdates: clause.AssignmentColumns([]string{"device_id", "platform", "is_active", "updated_at"}),
+	}).Create(&pt).Error
 }
 
 // DeletePushToken removes a push token for a specific user only.
