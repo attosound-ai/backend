@@ -446,6 +446,44 @@ func (r *UserRepository) CreateRepresentativeWithManagedCreator(
 	return creator, nil
 }
 
+// AttachManagedCreator gives an account that ALREADY exists a new managed
+// creator, in one transaction: repUpdates (role and the representative's own
+// fields, may be empty) land on the existing row and the creator is created
+// with representative_id = rep.ID. Either both land or neither does, the same
+// rule as CreateRepresentativeWithManagedCreator for a brand new signup.
+func (r *UserRepository) AttachManagedCreator(
+	repID uint64,
+	repUpdates map[string]interface{},
+	creatorFields *models.ManagedCreatorFields,
+	creatorPasswordHash string,
+	inmateNumber, inmateState string,
+	consentToRecording bool,
+) (*models.User, error) {
+	var creator *models.User
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if len(repUpdates) > 0 {
+			if err := tx.Model(&models.User{}).Where("id = ?", repID).Updates(repUpdates).Error; err != nil {
+				return err
+			}
+		}
+		creator = buildManagedCreator(repID, creatorFields, inmateNumber, inmateState, consentToRecording)
+		if err := tx.Create(creator).Error; err != nil {
+			return err
+		}
+		if creatorPasswordHash != "" {
+			creatorCreds := &models.UserCredentials{UserID: creator.ID, PasswordHash: creatorPasswordHash}
+			if err := tx.Create(creatorCreds).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to attach managed creator: %w", err)
+	}
+	return creator, nil
+}
+
 // GetLinkedAccountIDs returns the full set of user IDs in the account group
 // anchored on the given representative (the anchor itself plus every managed
 // creator whose representative_id = anchor).
