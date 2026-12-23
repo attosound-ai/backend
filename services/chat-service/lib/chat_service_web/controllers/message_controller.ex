@@ -3,7 +3,7 @@ defmodule ChatServiceWeb.MessageController do
   require Logger
 
   alias ChatService.Messages.MessageService
-  alias ChatService.Conversations.ConversationService
+  alias ChatService.Conversations.Participation
   alias ChatService.Messages.ThreadInbox
 
   action_fallback ChatServiceWeb.FallbackController
@@ -17,23 +17,27 @@ defmodule ChatServiceWeb.MessageController do
     - limit: max number of messages (default 50, max 100)
   """
   def index(conn, %{"chat_id" => chat_id} = params) do
+    # RequireParticipant already read the caller's row for this chat.
+    conversation = conn.assigns.conversation
+
     opts =
       []
       |> maybe_add_before(params)
       |> maybe_add_limit(params)
-      |> maybe_add_since(conn.assigns[:user_id], chat_id)
+      |> maybe_add_since(conversation)
 
     # The other side is in its 30 day deletion grace: its messages are not
     # served (an empty page, so an open chat screen does not error out).
     result =
-      if other_side_hidden?(conn.assigns[:user_id], chat_id) do
+      if ChatService.Accounts.Deactivated.deactivated?(conversation.participant_id) do
         {:ok, %{messages: [], reactions: %{}, next_cursor: nil, has_more: false}}
       else
         MessageService.get_messages(chat_id, opts)
       end
 
     case result do
-      {:ok, %{messages: messages, reactions: reactions, next_cursor: next_cursor, has_more: has_more}} ->
+      {:ok,
+       %{messages: messages, reactions: reactions, next_cursor: next_cursor, has_more: has_more}} ->
         conn
         |> put_status(200)
         |> put_view(ChatServiceWeb.MessageView)
@@ -60,20 +64,23 @@ defmodule ChatServiceWeb.MessageController do
   this thread id, oldest first.
   """
   def thread(conn, %{"chat_id" => conversation_id, "thread_id" => thread_id}) do
-    user_id = conn.assigns.user_id
-
-    with {:ok, _conversation} <- ConversationService.find_conversation(user_id, conversation_id),
-         {:ok, messages} <- MessageService.get_thread_messages(conversation_id, thread_id) do
+    # Participation is checked by RequireParticipant in the router.
+    with {:ok, messages} <- MessageService.get_thread_messages(conversation_id, thread_id) do
       conn
       |> put_view(ChatServiceWeb.MessageView)
       |> render("index.json", messages: messages, next_cursor: nil, has_more: false)
     else
       {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{success: false, data: nil, error: "Conversation not found"})
+        conn
+        |> put_status(404)
+        |> json(%{success: false, data: nil, error: "Conversation not found"})
 
       {:error, reason} ->
         Logger.error("Failed to load thread #{thread_id}: #{inspect(reason)}")
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to load thread"})
+
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to load thread"})
     end
   end
 
@@ -83,20 +90,22 @@ defmodule ChatServiceWeb.MessageController do
   Every message pinned in this conversation, newest first.
   """
   def pinned(conn, %{"chat_id" => conversation_id}) do
-    user_id = conn.assigns.user_id
-
-    with {:ok, _conversation} <- ConversationService.find_conversation(user_id, conversation_id),
-         {:ok, messages} <- MessageService.get_pinned_messages(conversation_id) do
+    with {:ok, messages} <- MessageService.get_pinned_messages(conversation_id) do
       conn
       |> put_view(ChatServiceWeb.MessageView)
       |> render("index.json", messages: messages, next_cursor: nil, has_more: false)
     else
       {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{success: false, data: nil, error: "Conversation not found"})
+        conn
+        |> put_status(404)
+        |> json(%{success: false, data: nil, error: "Conversation not found"})
 
       {:error, reason} ->
         Logger.error("Failed to load pinned messages for #{conversation_id}: #{inspect(reason)}")
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to load pinned messages"})
+
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to load pinned messages"})
     end
   end
 
@@ -108,8 +117,7 @@ defmodule ChatServiceWeb.MessageController do
   def pin(conn, %{"chat_id" => conversation_id, "message_id" => message_id}) do
     user_id = conn.assigns.user_id
 
-    with {:ok, _conversation} <- ConversationService.find_conversation(user_id, conversation_id),
-         {:ok, payload} <- MessageService.pin_message(conversation_id, message_id, user_id) do
+    with {:ok, payload} <- MessageService.pin_message(conversation_id, message_id, user_id) do
       conn |> put_status(200) |> json(%{success: true, data: payload, error: nil})
     else
       {:error, :not_found} ->
@@ -117,7 +125,10 @@ defmodule ChatServiceWeb.MessageController do
 
       {:error, reason} ->
         Logger.error("Failed to pin #{message_id}: #{inspect(reason)}")
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to pin message"})
+
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to pin message"})
     end
   end
 
@@ -127,16 +138,20 @@ defmodule ChatServiceWeb.MessageController do
   def unpin(conn, %{"chat_id" => conversation_id, "message_id" => message_id}) do
     user_id = conn.assigns.user_id
 
-    with {:ok, _conversation} <- ConversationService.find_conversation(user_id, conversation_id),
-         {:ok, payload} <- MessageService.unpin_message(conversation_id, message_id, user_id) do
+    with {:ok, payload} <- MessageService.unpin_message(conversation_id, message_id, user_id) do
       conn |> put_status(200) |> json(%{success: true, data: payload, error: nil})
     else
       {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{success: false, data: nil, error: "Conversation not found"})
+        conn
+        |> put_status(404)
+        |> json(%{success: false, data: nil, error: "Conversation not found"})
 
       {:error, reason} ->
         Logger.error("Failed to unpin #{message_id}: #{inspect(reason)}")
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to unpin message"})
+
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to unpin message"})
     end
   end
 
@@ -171,7 +186,7 @@ defmodule ChatServiceWeb.MessageController do
         # it. Turns a non-member / unknown conversation into a deterministic 404
         # instead of a Cassandra-driven 500 (the client now always resolves the
         # conversation first, so this should never trip in normal flows).
-        case ConversationService.find_conversation(user_id, conversation_id) do
+        case Participation.fetch(user_id, conversation_id) do
           {:ok, conversation} ->
             if ChatService.Accounts.Deactivated.deactivated?(conversation.participant_id) do
               # The other side is in its 30 day deletion grace: nobody can
@@ -303,13 +318,20 @@ defmodule ChatServiceWeb.MessageController do
           conn |> put_status(403) |> json(%{success: false, data: nil, error: "Not the sender"})
 
         {:error, :not_found} ->
-          conn |> put_status(404) |> json(%{success: false, data: nil, error: "Message not found"})
+          conn
+          |> put_status(404)
+          |> json(%{success: false, data: nil, error: "Message not found"})
 
-        {:error, reason} when reason in [:edit_window_closed, :edit_limit_reached, :not_editable] ->
-          conn |> put_status(422) |> json(%{success: false, data: nil, error: Atom.to_string(reason)})
+        {:error, reason}
+        when reason in [:edit_window_closed, :edit_limit_reached, :not_editable] ->
+          conn
+          |> put_status(422)
+          |> json(%{success: false, data: nil, error: Atom.to_string(reason)})
 
         {:error, _reason} ->
-          conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to edit message"})
+          conn
+          |> put_status(500)
+          |> json(%{success: false, data: nil, error: "Failed to edit message"})
       end
     end
   end
@@ -332,7 +354,9 @@ defmodule ChatServiceWeb.MessageController do
         conn |> put_status(404) |> json(%{success: false, data: nil, error: "Message not found"})
 
       {:error, _reason} ->
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to delete message"})
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to delete message"})
     end
   end
 
@@ -349,11 +373,16 @@ defmodule ChatServiceWeb.MessageController do
 
     case ThreadInbox.list(user_id) do
       {:ok, threads} ->
-        conn |> put_status(200) |> json(%{success: true, data: %{threads: Enum.map(threads, &thread_json/1)}})
+        conn
+        |> put_status(200)
+        |> json(%{success: true, data: %{threads: Enum.map(threads, &thread_json/1)}})
 
       {:error, reason} ->
         Logger.error("Failed to list threads for #{user_id}: #{inspect(reason)}")
-        conn |> put_status(500) |> json(%{success: false, data: nil, error: "Failed to list threads"})
+
+        conn
+        |> put_status(500)
+        |> json(%{success: false, data: nil, error: "Failed to list threads"})
     end
   end
 
@@ -378,7 +407,10 @@ defmodule ChatServiceWeb.MessageController do
     user_id = conn.assigns.user_id
     following = params["following"] != false
     ThreadInbox.set_following(user_id, thread_id, following)
-    conn |> put_status(200) |> json(%{success: true, data: %{thread_id: thread_id, following: following}})
+
+    conn
+    |> put_status(200)
+    |> json(%{success: true, data: %{thread_id: thread_id, following: following}})
   end
 
   defp thread_json(thread) do
@@ -397,28 +429,10 @@ defmodule ChatServiceWeb.MessageController do
     }
   end
 
-  # True when the other participant of this chat is in its deletion grace.
-  # No Cassandra lookup at all while nobody is in grace.
-  defp other_side_hidden?(nil, _chat_id), do: false
-
-  defp other_side_hidden?(user_id, chat_id) do
-    ChatService.Accounts.Deactivated.any?() and
-      case ConversationService.find_conversation(user_id, chat_id) do
-        {:ok, %{participant_id: p}} -> ChatService.Accounts.Deactivated.deactivated?(p)
-        _ -> false
-      end
-  end
-
   # A reader who deleted this chat only sees what arrived after they did.
-  # Their own row carries the stamp; anyone else's read is untouched.
-  defp maybe_add_since(opts, nil, _chat_id), do: opts
-
-  defp maybe_add_since(opts, user_id, chat_id) do
-    case ConversationService.find_conversation(user_id, chat_id) do
-      {:ok, %{cleared_at: %DateTime{} = at}} -> Keyword.put(opts, :since, at)
-      _ -> opts
-    end
-  end
+  # Their own row carries the stamp.
+  defp maybe_add_since(opts, %{cleared_at: %DateTime{} = at}), do: Keyword.put(opts, :since, at)
+  defp maybe_add_since(opts, _conversation), do: opts
 
   defp maybe_add_before(opts, %{"before" => before}) when is_binary(before) and before != "" do
     Keyword.put(opts, :before, before)

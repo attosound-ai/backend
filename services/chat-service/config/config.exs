@@ -23,6 +23,10 @@ config :logger, :console,
 
 config :phoenix, :json_library, Jason
 
+# The socket connect log prints its params, and the app connects with
+# `token=<JWT>`: without this every access token landed in the Railway logs.
+config :phoenix, :filter_parameters, ["password", "token"]
+
 # --- Telemetry: Sentry (error tracking) ---
 # DSN is intentionally nil by default so dev/test do not send events.
 # It is populated from SENTRY_DSN in runtime.exs (prod).

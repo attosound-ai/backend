@@ -4,7 +4,7 @@ defmodule ChatServiceWeb.ChatChannel do
   alias ChatServiceWeb.TokenExpiry
 
   alias ChatService.Messages.MessageService
-  alias ChatService.Conversations.ConversationService
+  alias ChatService.Conversations.Participation
   alias ChatService.Reactions.ReactionService
   alias ChatService.Messages.Message
 
@@ -28,7 +28,8 @@ defmodule ChatServiceWeb.ChatChannel do
   defp join_conversation(conversation_id, socket) do
     user_id = socket.assigns.user_id
 
-    case ConversationService.find_conversation(user_id, conversation_id) do
+    # The same check as every HTTP route with a :chat_id (RequireParticipant).
+    case Participation.fetch(user_id, conversation_id) do
       {:ok, _conversation} ->
         socket = assign(socket, :conversation_id, conversation_id)
         send(self(), :after_join)
@@ -136,7 +137,7 @@ defmodule ChatServiceWeb.ChatChannel do
       ]
       |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
 
-    with {:ok, conversation} <- ConversationService.find_conversation(user_id, conversation_id),
+    with {:ok, conversation} <- Participation.fetch(user_id, conversation_id),
          # The other side is in its 30 day deletion grace: nobody writes to it.
          false <- ChatService.Accounts.Deactivated.deactivated?(conversation.participant_id),
          opts <- [recipient_id: conversation.participant_id] ++ reply_opts ++ extra_opts,
@@ -162,11 +163,9 @@ defmodule ChatServiceWeb.ChatChannel do
     end
   end
 
-  @doc """
-  Handle "typing" indicator events.
-
-  Broadcasts typing status to all other participants in the channel.
-  """
+  # Handle "typing" indicator events.
+  #
+  # Broadcasts typing status to all other participants in the channel.
   def handle_in("typing", %{"is_typing" => is_typing} = payload, socket) do
     user_id = socket.assigns.user_id
     conversation_id = socket.assigns.conversation_id
@@ -188,11 +187,9 @@ defmodule ChatServiceWeb.ChatChannel do
     {:noreply, socket}
   end
 
-  @doc """
-  Handle "mark_read" events.
-
-  Marks all messages in the conversation as read for the current user.
-  """
+  # Handle "mark_read" events.
+  #
+  # Marks all messages in the conversation as read for the current user.
   def handle_in("mark_read", _payload, socket) do
     user_id = socket.assigns.user_id
     conversation_id = socket.assigns.conversation_id
@@ -212,17 +209,21 @@ defmodule ChatServiceWeb.ChatChannel do
     end
   end
 
-  @doc """
-  Handle "add_reaction" events from the client.
-  Payload: %{"message_id" => string, "emoji" => string}
-  """
+  # Handle "add_reaction" events from the client.
+  # Payload: %{"message_id" => string, "emoji" => string}
   def handle_in("add_reaction", %{"message_id" => message_id, "emoji" => emoji}, socket) do
     user_id = socket.assigns.user_id
     conversation_id = socket.assigns.conversation_id
 
-    case ReactionService.add_reaction(message_id, conversation_id, user_id, emoji) do
-      {:ok, _reaction} ->
-        {:reply, {:ok, %{status: "added"}}, socket}
+    # The channel is this conversation, but the message id comes from the
+    # client: it has to be a message of this conversation.
+    with :ok <- Participation.message_in_conversation(conversation_id, message_id),
+         {:ok, _reaction} <-
+           ReactionService.add_reaction(message_id, conversation_id, user_id, emoji) do
+      {:reply, {:ok, %{status: "added"}}, socket}
+    else
+      {:error, :not_found} ->
+        {:reply, {:error, %{reason: "message_not_found"}}, socket}
 
       {:error, reason} ->
         Logger.error("Failed to add reaction: #{inspect(reason)}")
@@ -230,10 +231,8 @@ defmodule ChatServiceWeb.ChatChannel do
     end
   end
 
-  @doc """
-  Handle "remove_reaction" events from the client.
-  Payload: %{"message_id" => string, "emoji" => string}
-  """
+  # Handle "remove_reaction" events from the client.
+  # Payload: %{"message_id" => string, "emoji" => string}
   def handle_in("remove_reaction", %{"message_id" => message_id, "emoji" => emoji}, socket) do
     user_id = socket.assigns.user_id
     conversation_id = socket.assigns.conversation_id
@@ -248,11 +247,9 @@ defmodule ChatServiceWeb.ChatChannel do
     end
   end
 
-  @doc """
-  Handle "edit_message" events from the client.
-  Payload: %{"message_id" => string, "content" => string}
-  Only the original sender can edit.
-  """
+  # Handle "edit_message" events from the client.
+  # Payload: %{"message_id" => string, "content" => string}
+  # Only the original sender can edit.
   def handle_in(
         "edit_message",
         %{"message_id" => message_id, "content" => content} = payload,
@@ -284,11 +281,9 @@ defmodule ChatServiceWeb.ChatChannel do
     end
   end
 
-  @doc """
-  Handle "delete_message" events from the client.
-  Payload: %{"message_id" => string}
-  Only the original sender can delete. Performs a soft delete.
-  """
+  # Handle "delete_message" events from the client.
+  # Payload: %{"message_id" => string}
+  # Only the original sender can delete. Performs a soft delete.
   def handle_in("delete_message", %{"message_id" => message_id}, socket) do
     user_id = socket.assigns.user_id
     conversation_id = socket.assigns.conversation_id
