@@ -387,6 +387,95 @@ maybe("audio pipeline with ffmpeg", () => {
     expect(out.truePeakDbtp!).toBeLessThanOrEqual(-1.5);
   });
 
+  /** Muestras float de un canal, a la frecuencia del archivo. */
+  function channel(path: string, ch: number, fromSec: number, lenSec: number): Float32Array {
+    const r = spawnSync("ffmpeg", [
+      "-v", "error", "-ss", String(fromSec), "-t", String(lenSec), "-i", path,
+      "-af", `pan=mono|c0=c${ch}`, "-f", "f32le", "-",
+    ], { maxBuffer: 64 * 1024 * 1024 });
+    const b = r.stdout as Buffer;
+    return new Float32Array(b.buffer, b.byteOffset, Math.floor(b.length / 4));
+  }
+
+  // 30 dic 2026: el pan del carril se guardaba pero la exportación lo
+  // ignoraba. Ley de la app: el lado hacia el que se gira a 1, el otro con el
+  // coseno; en el centro los dos a 1.
+  describe("lane pan", () => {
+    const one = (laneIndex: number, volume = 1) => ({
+      segmentId: "old", startInSegment: 0, endInSegment: 2000, order: 0, laneIndex, positionInTimeline: 0, volume,
+    });
+
+    async function exportWith(
+      clips: ReturnType<typeof one>[],
+      lanePans: Record<number, number> | undefined,
+      options: Record<string, unknown> = { format: "wav" },
+      extra: Record<string, unknown> = {},
+    ) {
+      const { svc, uploads } = makeService({
+        old: { id: "old", storageBucket: "b", storageKey: wav8k, format: "wav", durationMs: 2000 },
+        ...extra,
+      });
+      const res = await svc.exportProject(clips, "p-pan", undefined, options as never, undefined, lanePans);
+      const file = join(dir, `pan-${Math.random().toString(36).slice(2)}.wav`);
+      await fs.writeFile(file, uploads[0].data);
+      return { res, file };
+    }
+
+    it("a mono project with no pan stays exactly mono, as before", async () => {
+      const { res, file } = await exportWith([one(0)], { 0: 0.004 });
+      expect(res).toMatchObject({ sampleRate: 8000, channels: 1 });
+      expect(probe(file)).toMatchObject({ rate: 8000, channels: 1, codec: "pcm_s16le" });
+    });
+
+    it("pan 1 leaves the left side silent and the right one equal to the centered mix", async () => {
+      const center = await exportWith([one(0)], undefined);
+      const right = await exportWith([one(0)], { 0: 1 });
+      expect(right.res).toMatchObject({ sampleRate: 8000, channels: 2 });
+      expect(probe(right.file)).toMatchObject({ rate: 8000, channels: 2 });
+      expect(peak(channel(right.file, 0, 0.2, 1.5))).toBeLessThan(1e-4);
+      const mono = rmsDb(channel(center.file, 0, 0.2, 1.5));
+      expect(Math.abs(rmsDb(channel(right.file, 1, 0.2, 1.5)) - mono)).toBeLessThan(0.1);
+    });
+
+    it("pan -0.5 keeps the left side and takes the right to cos(pi/4)", async () => {
+      const { file } = await exportWith([one(0)], { 0: -0.5 });
+      const l = rmsDb(channel(file, 0, 0.2, 1.5));
+      const r = rmsDb(channel(file, 1, 0.2, 1.5));
+      expect(Math.abs(r - l - 20 * Math.log10(Math.SQRT1_2))).toBeLessThan(0.05);
+    });
+
+    it("two lanes panned apart land on their own sides, the rest of the mix in stereo", async () => {
+      const hi = join(dir, "call-8k-1000.wav");
+      ff(["-f", "lavfi", "-i", tone(1000, 8000, 2), "-ac", "1", "-c:a", "pcm_s16le", hi]);
+      const { file } = await exportWith(
+        [one(0), { ...one(1), segmentId: "hi" }, { ...one(2), volume: 0.5 }],
+        { 0: -1, 1: 1 },
+        { format: "wav" },
+        { hi: { id: "hi", storageBucket: "b", storageKey: hi, format: "wav", durationMs: 2000 } },
+      );
+      // Lane 2 (no pan) is 440 Hz in the middle; lane 0 adds 440 on the left
+      // only and lane 1 brings 1000 Hz on the right only.
+      expect(toneHz(file, 0.3, 1.2, 0)).toBeGreaterThan(430);
+      expect(toneHz(file, 0.3, 1.2, 0)).toBeLessThan(450);
+      const left = rmsDb(channel(file, 0, 0.2, 1.5));
+      const right = rmsDb(channel(file, 1, 0.2, 1.5));
+      // Left: 440 at 1 + 0.5 = 1.5. Right: 440 at 0.5 plus 1000 at 1, power
+      // 0.25 + 1 = 1.25 against 2.25: 2.55 dB below.
+      expect(Math.abs(left - right - 10 * Math.log10(2.25 / 1.25))).toBeLessThan(0.1);
+    });
+
+    it("a panned lane that is muted does not turn a mono project stereo", async () => {
+      const { res } = await exportWith([one(0), one(1, 0)], { 1: 1 });
+      expect(res.channels).toBe(1);
+    });
+
+    it("an exporter asking for one channel still gets mono", async () => {
+      const { res, file } = await exportWith([one(0)], { 0: 1 }, { format: "wav", channels: 1 });
+      expect(res.channels).toBe(1);
+      expect(probe(file).channels).toBe(1);
+    });
+  });
+
   // Derrick Fogle, 12 dic: toda exportación con título o autor de dos
   // palabras devolvía 500 porque fluent-ffmpeg partía "title=The Mirror".
   it.each([

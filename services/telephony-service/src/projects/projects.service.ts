@@ -22,6 +22,7 @@ import {
   type ClipAggregateRow,
   type TimelineSummary,
 } from "./timeline-summary";
+import { lanePansFrom, normalizePan } from "./lane-pan";
 
 /** A project in the list, with its counts. */
 export type ProjectListItem = Project &
@@ -34,7 +35,7 @@ export type ProjectListItem = Project &
  *   2. any lane soloed and this one is not -> 0
  *   3. otherwise         -> clipVolume * 10^(gainDb / 20), floored to 0 below -60 dB
  */
-type LaneMix = { gainDb?: number; muted?: boolean; solo?: boolean };
+type LaneMix = { gainDb?: number; muted?: boolean; solo?: boolean; pan?: number };
 const DB_MIN = -60;
 const dbToLinear = (db: number): number => Math.pow(10, db / 20);
 function mixVolume(
@@ -567,6 +568,7 @@ export class ProjectsService {
       gain_db: l?.gainDb ?? 0,
       muted: l?.muted === true,
       solo: l?.solo === true,
+      pan: normalizePan(l?.pan),
       clips: clips.filter((c) => String(c.laneIndex ?? 0) === idx).length,
     }));
     const silenced = mixed.filter((c) => c.volume === 0).length;
@@ -581,6 +583,7 @@ export class ProjectsService {
       lanes: laneSummary,
       any_solo: anySolo,
       lanes_with_gain: laneSummary.filter((l) => l.gain_db !== 0).length,
+      lanes_with_pan: laneSummary.filter((l) => l.pan !== 0).length,
       clips_non_unity_volume: clips.filter(
         (c) => typeof c.volume === "number" && c.volume !== 1,
       ).length,
@@ -606,6 +609,9 @@ export class ProjectsService {
       settings.master,
       exportOptions,
       settings.automation,
+      // El pan va aparte: no se pliega en el volumen del clip como la
+      // ganancia, porque reparte el carril entre los dos canales.
+      lanePansFrom(lanes),
     );
 
     // Update project status

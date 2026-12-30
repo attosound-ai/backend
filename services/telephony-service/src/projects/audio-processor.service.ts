@@ -54,6 +54,7 @@ import {
   type LoudnessMeasure,
   type LoudnessPlan,
 } from "./loudness";
+import { lanePanFilter, mixNeedsStereoForPan, normalizePan } from "./lane-pan";
 
 /** El binario de ffmpeg: el mismo que usa fluent-ffmpeg. */
 const FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
@@ -799,6 +800,11 @@ export class AudioProcessorService {
     }[],
     outputPath: string,
     target: { sampleRate: number; channels: 1 | 2 },
+    /**
+     * Pan del carril (lane-pan.lanePanFilter), sobre la suma del carril ya
+     * en estéreo. null o ausente: el grafo queda igual que antes.
+     */
+    panFilter?: string | null,
   ): Promise<void> {
     const EDGE_FADE_SEC = 0.004;
     await new Promise<void>((resolve, reject) => {
@@ -833,10 +839,11 @@ export class AudioProcessorService {
         );
       });
       const mixInputs = placed.map((_, i) => `[c${i}]`).join("");
+      const pan = panFilter ? `,${panFilter}` : "";
       const filter =
         placed.length === 1
-          ? `${chains[0].replace(`[c0]`, "[out]")}`
-          : `${chains.join(";")};${mixInputs}amix=inputs=${placed.length}:duration=longest:normalize=0[out]`;
+          ? `${chains[0].replace(`[c0]`, `${pan}[out]`)}`
+          : `${chains.join(";")};${mixInputs}amix=inputs=${placed.length}:duration=longest:normalize=0${pan}[out]`;
       cmd
         .complexFilter(filter, "out")
         .output(outputPath)
@@ -970,6 +977,11 @@ export class AudioProcessorService {
     master?: MasterEffects,
     options?: ExportOptions,
     automation?: Record<string, Array<[number, number]>>,
+    /**
+     * Pan de cada carril por índice, de -1 (izquierda) a 1 (derecha). Si
+     * ningún carril que suene tiene pan, la mezcla sale como siempre.
+     */
+    lanePans?: Record<number, number>,
   ): Promise<{
     downloadUrl: string;
     fileSizeBytes: number;
@@ -1008,8 +1020,8 @@ export class AudioProcessorService {
         format: MixInputFormat;
         durationMs: number;
       };
-      const lanesPlaced: Placed[][] = [];
-      for (const [, laneClips] of byLane) {
+      const lanesPlaced: { laneIndex: number; placed: Placed[] }[] = [];
+      for (const [laneIndex, laneClips] of byLane) {
         const sortedClips = [...laneClips].sort((a, b) => a.order - b.order);
         const placed: Placed[] = [];
         let sequentialCursorMs = 0;
@@ -1053,13 +1065,29 @@ export class AudioProcessorService {
           });
         }
 
-        if (placed.length > 0) lanesPlaced.push(placed);
+        if (placed.length > 0) lanesPlaced.push({ laneIndex, placed });
       }
 
-      const target = mixFormat(lanesPlaced.flat().map((p) => p.format));
-      for (const placed of lanesPlaced) {
+      const allPlaced = lanesPlaced.flatMap((l) => l.placed);
+      const sourceFormat = mixFormat(allPlaced.map((p) => p.format));
+      // Con un carril con pan la mezcla entera va en estéreo: cada carril se
+      // sube a estéreo con el mismo nivel en los dos lados (mixInputFilters)
+      // y luego recibe su pan, así amix suma todo en estéreo. Sin pan nada
+      // cambia: un proyecto mono sigue saliendo mono.
+      const panned = mixNeedsStereoForPan(
+        lanesPlaced.map((l) => ({
+          laneIndex: l.laneIndex,
+          audible: l.placed.some((p) => p.volume > 0),
+        })),
+        lanePans,
+      );
+      const target: { sampleRate: number; channels: 1 | 2 } = panned
+        ? { ...sourceFormat, channels: 2 }
+        : sourceFormat;
+      for (const { laneIndex, placed } of lanesPlaced) {
         const laneOutput = join(tmpdir(), `lane-${randomUUID()}.wav`);
-        await this.placeClipsOnLane(placed, laneOutput, target);
+        const panFilter = panned ? lanePanFilter(lanePans?.[laneIndex]) : null;
+        await this.placeClipsOnLane(placed, laneOutput, target, panFilter);
         laneFiles.push(laneOutput);
         allTmpFiles.push(laneOutput);
         // Los intermedios son float (el doble que en 16 bits): cada corte se
@@ -1070,8 +1098,13 @@ export class AudioProcessorService {
       if (laneFiles.length === 0) {
         throw new NotFoundException("No valid clips to export");
       }
+      const panLog = panned
+        ? ` pan=${lanesPlaced
+            .map((l) => `${l.laneIndex}:${normalizePan(lanePans?.[l.laneIndex]).toFixed(2)}`)
+            .join(",")} source_channels=${sourceFormat.channels}`
+        : "";
       this.logger.log(
-        `Export format: project=${projectId} rate=${target.sampleRate} channels=${target.channels} clips=${lanesPlaced.flat().length}`,
+        `Export format: project=${projectId} rate=${target.sampleRate} channels=${target.channels} clips=${allPlaced.length}${panLog}`,
       );
 
       // Mix lanes together (or just use single lane output)
