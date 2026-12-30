@@ -427,14 +427,47 @@ maybe("audio pipeline with ffmpeg", () => {
       expect(probe(file)).toMatchObject({ rate: 8000, channels: 1, codec: "pcm_s16le" });
     });
 
-    it("pan 1 leaves the left side silent and the right one equal to the centered mix", async () => {
+    it("pan 1 leaves the left side silent and carries the whole mono loudness on the right", async () => {
       const center = await exportWith([one(0)], undefined);
       const right = await exportWith([one(0)], { 0: 1 });
       expect(right.res).toMatchObject({ sampleRate: 8000, channels: 2 });
       expect(probe(right.file)).toMatchObject({ rate: 8000, channels: 2 });
       expect(peak(channel(right.file, 0, 0.2, 1.5))).toBeLessThan(1e-4);
+      // Normalized to -13 (stereo only for the pan): one speaker 3 dB up
+      // carries what the mono played on two speakers.
       const mono = rmsDb(channel(center.file, 0, 0.2, 1.5));
-      expect(Math.abs(rmsDb(channel(right.file, 1, 0.2, 1.5)) - mono)).toBeLessThan(0.1);
+      expect(Math.abs(rmsDb(channel(right.file, 1, 0.2, 1.5)) - mono - 3)).toBeLessThan(0.1);
+    });
+
+    it("a mono project that goes stereo only for the pan sounds as loud as today's mono on two speakers", async () => {
+      // (a) today: mono at -16, played on two speakers (duplicated).
+      const mono = await exportWith([one(0)], undefined);
+      const dup = join(dir, "pan-dup.wav");
+      ff(["-i", mono.file, "-af", "pan=stereo|c0=c0|c1=c0", "-c:a", "pcm_s16le", dup]);
+      const a = (await makeService({}).svc.measureLoudness(dup)).integratedLufs!;
+      // (b) the same project with the lane nudged to 0.1.
+      const nudged = await exportWith([one(0)], { 0: 0.1 });
+      expect(nudged.res.channels).toBe(2);
+      const b = (await makeService({}).svc.measureLoudness(nudged.file)).integratedLufs!;
+      expect(Math.abs(a - b)).toBeLessThanOrEqual(0.5);
+      // Without the -13 target (b) would sit about 3 LU below (a).
+      expect(Math.abs(b + 13)).toBeLessThanOrEqual(0.3);
+      // And the mono export itself is still at -16.
+      expect(Math.abs((await makeService({}).svc.measureLoudness(mono.file)).integratedLufs! + 16)).toBeLessThanOrEqual(0.3);
+    });
+
+    it("a stereo project keeps the -16 target when a lane is panned", async () => {
+      const take = await stored(m4a48);
+      const { svc, uploads } = makeService({
+        take: { id: "take", storageBucket: "b", storageKey: take, format: "m4a", durationMs: 2000 },
+      });
+      await svc.exportProject(
+        [{ segmentId: "take", startInSegment: 0, endInSegment: 2000, order: 0, laneIndex: 0, positionInTimeline: 0 }],
+        "p-pan-st", undefined, { format: "wav" } as never, undefined, { 0: 0.3 },
+      );
+      const file = join(dir, "pan-st.wav");
+      await fs.writeFile(file, uploads[0].data);
+      expect(Math.abs((await svc.measureLoudness(file)).integratedLufs! + 16)).toBeLessThanOrEqual(0.3);
     });
 
     it("pan -0.5 keeps the left side and takes the right to cos(pi/4)", async () => {
@@ -469,10 +502,12 @@ maybe("audio pipeline with ffmpeg", () => {
       expect(res.channels).toBe(1);
     });
 
-    it("an exporter asking for one channel still gets mono", async () => {
+    it("an exporter asking for one channel gets today's mono, the pan does not apply", async () => {
+      const plain = await exportWith([one(0)], undefined, { format: "wav", channels: 1 });
       const { res, file } = await exportWith([one(0)], { 0: 1 }, { format: "wav", channels: 1 });
       expect(res.channels).toBe(1);
       expect(probe(file).channels).toBe(1);
+      expect(Math.abs(rmsDb(channel(file, 0, 0.2, 1.5)) - rmsDb(channel(plain.file, 0, 0.2, 1.5)))).toBeLessThan(0.05);
     });
   });
 

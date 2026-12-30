@@ -1,4 +1,6 @@
+import { LOUDNESS_TARGET_LUFS } from "./loudness";
 import {
+  exportLoudnessTarget,
   lanePanFilter,
   lanePansFrom,
   mixNeedsStereoForPan,
@@ -79,5 +81,14 @@ describe("lane pan", () => {
     expect(mixNeedsStereoForPan(lanes, { 1: 1 })).toBe(false);
     expect(mixNeedsStereoForPan(lanes, { 7: 1 })).toBe(false);
     expect(mixNeedsStereoForPan(lanes, { 0: -0.3 })).toBe(true);
+  });
+
+  it("a mono mix that went stereo only for the pan is normalized 3 LU higher", () => {
+    expect(LOUDNESS_TARGET_LUFS).toBe(-16);
+    expect(exportLoudnessTarget({ sourceChannels: 1, pannedToStereo: true })).toBe(-13);
+    // Mono as today, and stereo from its clips stays as it was, pan or not.
+    expect(exportLoudnessTarget({ sourceChannels: 1, pannedToStereo: false })).toBe(-16);
+    expect(exportLoudnessTarget({ sourceChannels: 2, pannedToStereo: false })).toBe(-16);
+    expect(exportLoudnessTarget({ sourceChannels: 2, pannedToStereo: true })).toBe(-16);
   });
 });

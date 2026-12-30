@@ -9,6 +9,8 @@
  * suena idéntico a antes (no es una ley de potencia constante a propósito).
  */
 
+import { LOUDNESS_TARGET_LUFS } from "./loudness";
+
 /** Por debajo de esto el carril cuenta como centrado. */
 export const PAN_DEAD_ZONE = 0.005;
 
@@ -68,4 +70,31 @@ export function mixNeedsStereoForPan(
 ): boolean {
   if (!lanePans) return false;
   return lanes.some((l) => l.audible && normalizePan(lanePans[l.laneIndex]) !== 0);
+}
+
+/**
+ * Objetivo de sonoridad cuando la mezcla salió estéreo solo por el pan.
+ *
+ * ebur128 mide un archivo mono como un solo canal, pero el teléfono lo
+ * reproduce por los dos altavoces. El mismo audio duplicado en estéreo mide
+ * 3 LU más; normalizado a -16 saldría unos 3 dB más bajo de lo que se oye
+ * hoy en mono solo porque alguien movió un pan. A -13 la sonoridad en dos
+ * altavoces queda igual que la del mono de hoy (mismo techo y limitador).
+ */
+export const PAN_UPMIX_TARGET_LUFS = LOUDNESS_TARGET_LUFS + 3;
+
+/**
+ * El objetivo de sonoridad de una exportación. Solo cambia cuando la salida
+ * es estéreo únicamente por el pan: todas las pistas con sonido eran mono
+ * antes de subirlas. Mono sigue a -16 y un estéreo de origen, igual.
+ */
+export function exportLoudnessTarget(mix: {
+  /** Canales de la mezcla según sus clips, antes del pan. */
+  sourceChannels: 1 | 2;
+  /** Si el pan obligó a armar la mezcla en estéreo. */
+  pannedToStereo: boolean;
+}): number {
+  return mix.pannedToStereo && mix.sourceChannels === 1
+    ? PAN_UPMIX_TARGET_LUFS
+    : LOUDNESS_TARGET_LUFS;
 }

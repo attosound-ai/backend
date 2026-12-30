@@ -45,6 +45,7 @@ import {
 import { PicosEnFlujo } from "./peak-stream";
 import {
   describeLoudness,
+  LOUDNESS_TARGET_LUFS,
   loudnessFilters,
   parseEbur128Summary,
   planLoudnessGain,
@@ -54,7 +55,12 @@ import {
   type LoudnessMeasure,
   type LoudnessPlan,
 } from "./loudness";
-import { lanePanFilter, mixNeedsStereoForPan, normalizePan } from "./lane-pan";
+import {
+  exportLoudnessTarget,
+  lanePanFilter,
+  mixNeedsStereoForPan,
+  normalizePan,
+} from "./lane-pan";
 
 /** El binario de ffmpeg: el mismo que usa fluent-ffmpeg. */
 const FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
@@ -621,9 +627,11 @@ export class AudioProcessorService {
     outputPath: string,
     target: { sampleRate: number; channels: 1 | 2 },
     projectId: string,
+    /** Objetivo en LUFS (lane-pan.exportLoudnessTarget); por omisión -16. */
+    targetLufs?: number,
   ): Promise<LoudnessPlan> {
     const measure = await this.measureLoudness(inputPath);
-    const plan = planLoudnessGain(measure);
+    const plan = planLoudnessGain(measure, { targetLufs });
     await this.writePcm16(
       inputPath,
       outputPath,
@@ -640,7 +648,8 @@ export class AudioProcessorService {
       );
     }
     this.logger.log(
-      `Export loudness: project=${projectId} ${describeLoudness(measure, plan, report)}`,
+      `Export loudness: project=${projectId} ${describeLoudness(measure, plan, report)}` +
+        ` target_lufs=${(targetLufs ?? LOUDNESS_TARGET_LUFS).toFixed(2)}`,
     );
     return plan;
   }
@@ -1074,13 +1083,17 @@ export class AudioProcessorService {
       // sube a estéreo con el mismo nivel en los dos lados (mixInputFilters)
       // y luego recibe su pan, así amix suma todo en estéreo. Sin pan nada
       // cambia: un proyecto mono sigue saliendo mono.
-      const panned = mixNeedsStereoForPan(
-        lanesPlaced.map((l) => ({
-          laneIndex: l.laneIndex,
-          audible: l.placed.some((p) => p.volume > 0),
-        })),
-        lanePans,
-      );
+      // Un archivo pedido en mono no tiene lados: sin pan sale exactamente
+      // como hoy, en vez de armarlo estéreo y bajarlo después a mono.
+      const panned =
+        options?.channels !== 1 &&
+        mixNeedsStereoForPan(
+          lanesPlaced.map((l) => ({
+            laneIndex: l.laneIndex,
+            audible: l.placed.some((p) => p.volume > 0),
+          })),
+          lanePans,
+        );
       const target: { sampleRate: number; channels: 1 | 2 } = panned
         ? { ...sourceFormat, channels: 2 }
         : sourceFormat;
@@ -1103,6 +1116,10 @@ export class AudioProcessorService {
             .map((l) => `${l.laneIndex}:${normalizePan(lanePans?.[l.laneIndex]).toFixed(2)}`)
             .join(",")} source_channels=${sourceFormat.channels}`
         : "";
+      const loudnessTarget = exportLoudnessTarget({
+        sourceChannels: sourceFormat.channels,
+        pannedToStereo: panned,
+      });
       this.logger.log(
         `Export format: project=${projectId} rate=${target.sampleRate} channels=${target.channels} clips=${allPlaced.length}${panLog}`,
       );
@@ -1149,7 +1166,15 @@ export class AudioProcessorService {
       const normalizedOutput = join(tmpdir(), `export-norm-${randomUUID()}.wav`);
       allTmpFiles.push(normalizedOutput);
       try {
-        await this.normalizeLoudness(finalOutput, normalizedOutput, target, projectId);
+        // Un mono que salió estéreo solo por el pan va a -13 LUFS, para que en
+        // dos altavoces suene igual de fuerte que el mono de hoy a -16.
+        await this.normalizeLoudness(
+          finalOutput,
+          normalizedOutput,
+          target,
+          projectId,
+          loudnessTarget,
+        );
       } catch (err) {
         this.logger.warn(
           `Loudness normalization failed, using un-normalized mix: project=${projectId} ${err}`,
