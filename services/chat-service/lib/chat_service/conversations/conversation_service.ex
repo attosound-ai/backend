@@ -7,6 +7,7 @@ defmodule ChatService.Conversations.ConversationService do
   """
 
   alias ChatService.Conversations.Conversation
+  alias ChatService.Conversations.RowCopies
   alias ChatService.Repo
 
   require Logger
@@ -29,9 +30,13 @@ defmodule ChatService.Conversations.ConversationService do
       {:ok, result} ->
         # A chat this user deleted keeps its row, so the other side can still
         # reach them, but it is gone from the list until a new message lands.
+        #
+        # Copies first, hidden second: when the newest row of a chat is
+        # hidden, an older copy must not stand in for it (Dec 31 2026).
         conversations =
           result
           |> Enum.to_list()
+          |> RowCopies.newest_per_conversation()
           |> Enum.reject(fn row -> row["hidden"] == true end)
           # The other side is in its 30 day deletion grace: the chat leaves
           # the list until it recovers (nothing is deleted).
@@ -150,9 +155,8 @@ defmodule ChatService.Conversations.ConversationService do
 
     case Repo.execute_prepared(query, %{"user_id" => {"text", user_id}}) do
       {:ok, result} ->
-        result
-        |> Enum.to_list()
-        |> Enum.find(fn row -> to_string(row["conversation_id"]) == conversation_id end)
+        {newest, _stale} = result |> Enum.to_list() |> RowCopies.split(conversation_id)
+        newest
 
       {:error, reason} ->
         Logger.error("Conversation row lookup failed: #{inspect(reason)}")
@@ -190,14 +194,21 @@ defmodule ChatService.Conversations.ConversationService do
   end
 
   @doc """
-  Reset unread count for a user's conversation.
-  Since we need to delete and re-insert (Cassandra clustering key includes updated_at),
-  we find the existing row first.
+  Reset the unread count of a user's conversation (the chat was opened or
+  read). Opening a chat also brings it out of hiding; what was cleared stays
+  cleared.
+
+  The row is changed in place. It used to be deleted and written again with
+  the same `updated_at`, and a new message landing between the read and that
+  write had already moved the conversation to a newer row, so the write
+  brought the old row back as a second copy of the chat (Dec 31 2026). The
+  conditional update touches only the row that is still there; if a message
+  moved it in the meantime, nothing is written, and the new row carries an
+  unread count that is right for that message.
   """
   def reset_unread_count(user_id, conversation_id) do
     find_query = """
-    SELECT user_id, conversation_id, participant_id, participant_name,
-           last_message, last_message_at, unread_count, updated_at, hidden, cleared_at
+    SELECT user_id, conversation_id, updated_at
     FROM conversations
     WHERE user_id = ?
     """
@@ -206,54 +217,32 @@ defmodule ChatService.Conversations.ConversationService do
 
     case Repo.execute_prepared(find_query, params) do
       {:ok, result} ->
-        result
-        |> Enum.to_list()
-        |> Enum.find(fn row -> to_string(row["conversation_id"]) == conversation_id end)
-        |> case do
-          nil ->
+        case result |> Enum.to_list() |> RowCopies.split(conversation_id) do
+          {nil, _} ->
             :ok
 
-          row ->
-            old_updated_at = row["updated_at"]
-
-            delete_query = """
-            DELETE FROM conversations
+          {row, stale} ->
+            update_query = """
+            UPDATE conversations
+            SET unread_count = ?, hidden = ?
             WHERE user_id = ? AND updated_at = ? AND conversation_id = ?
+            IF EXISTS
             """
 
-            delete_params = %{
+            update_params = %{
+              "unread_count" => {"int", 0},
+              "hidden" => {"boolean", false},
               "user_id" => {"text", user_id},
-              "updated_at" => {"timestamp", old_updated_at},
+              "updated_at" => {"timestamp", row["updated_at"]},
               "conversation_id" => {"uuid", conversation_id}
             }
 
-            Repo.execute_prepared(delete_query, delete_params)
+            case Repo.execute_prepared(update_query, update_params) do
+              {:ok, _} -> :ok
+              {:error, reason} -> Logger.error("Failed to reset unread count: #{inspect(reason)}")
+            end
 
-            # The row is written from scratch after the delete, so anything it
-            # carried has to be named again or it comes back null. Opening a
-            # chat also brings it out of hiding, but what was cleared stays
-            # cleared.
-            insert_query = """
-            INSERT INTO conversations (user_id, conversation_id, participant_id, participant_name,
-                                       last_message, last_message_at, unread_count, updated_at,
-                                       hidden, cleared_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-
-            insert_params = %{
-              "user_id" => {"text", user_id},
-              "conversation_id" => {"uuid", conversation_id},
-              "participant_id" => {"text", to_string(row["participant_id"])},
-              "participant_name" => {"text", row["participant_name"] || ""},
-              "last_message" => {"text", row["last_message"] || ""},
-              "last_message_at" => {"timestamp", row["last_message_at"] || old_updated_at},
-              "unread_count" => {"int", 0},
-              "updated_at" => {"timestamp", old_updated_at},
-              "hidden" => {"boolean", false},
-              "cleared_at" => {"timestamp", row["cleared_at"]}
-            }
-
-            Repo.execute_prepared(insert_query, insert_params)
+            delete_rows(user_id, conversation_id, stale)
         end
 
         :ok
@@ -269,7 +258,7 @@ defmodule ChatService.Conversations.ConversationService do
   """
   def get_total_unread(user_id) do
     query = """
-    SELECT unread_count, hidden FROM conversations
+    SELECT conversation_id, updated_at, unread_count, hidden FROM conversations
     WHERE user_id = ?
     """
 
@@ -280,6 +269,7 @@ defmodule ChatService.Conversations.ConversationService do
         total =
           result
           |> Enum.to_list()
+          |> RowCopies.newest_per_conversation()
           |> Enum.reject(fn row -> row["hidden"] == true end)
           |> Enum.reduce(0, fn row, acc -> acc + (row["unread_count"] || 0) end)
 
@@ -292,9 +282,18 @@ defmodule ChatService.Conversations.ConversationService do
   end
 
   @doc """
-  Find a conversation by conversation_id for a specific user.
+  Find a conversation by conversation_id for a specific user (its newest row).
   """
   def find_conversation(user_id, conversation_id) do
+    case conversation_rows(user_id, conversation_id) do
+      {:ok, {nil, _stale}} -> {:error, :not_found}
+      {:ok, {row, _stale}} -> {:ok, Conversation.from_row(row)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # `{newest, stale}` rows of one conversation in a user's partition.
+  defp conversation_rows(user_id, conversation_id) do
     query = """
     SELECT user_id, conversation_id, participant_id, participant_name,
            last_message, last_message_at, unread_count, updated_at, hidden, cleared_at
@@ -302,22 +301,44 @@ defmodule ChatService.Conversations.ConversationService do
     WHERE user_id = ?
     """
 
-    params = %{"user_id" => {"text", user_id}}
+    params = %{"user_id" => {"text", to_string(user_id)}}
 
     case Repo.execute_prepared(query, params) do
       {:ok, result} ->
-        result
-        |> Enum.to_list()
-        |> Enum.find(fn row -> to_string(row["conversation_id"]) == conversation_id end)
-        |> case do
-          nil -> {:error, :not_found}
-          row -> {:ok, Conversation.from_row(row)}
-        end
+        {:ok, result |> Enum.to_list() |> RowCopies.split(conversation_id)}
 
       {:error, reason} ->
         Logger.error("Failed to find conversation: #{inspect(reason)}")
         {:error, :query_failed}
     end
+  end
+
+  # Remove rows of a conversation by their exact key. Used for stale copies
+  # and for the row a rewrite replaces.
+  #
+  # Conditional like every other write to an existing row here: marking read,
+  # deleting a chat and the list preview are `IF EXISTS` writes, and Cassandra
+  # only orders conditional writes among themselves. A plain delete racing one
+  # of them can lose and leave the old row behind as a copy.
+  defp delete_rows(user_id, conversation_id, rows) do
+    delete_query = """
+    DELETE FROM conversations
+    WHERE user_id = ? AND updated_at = ? AND conversation_id = ?
+    IF EXISTS
+    """
+
+    Enum.each(rows, fn row ->
+      delete_params = %{
+        "user_id" => {"text", to_string(user_id)},
+        "updated_at" => {"timestamp", row["updated_at"]},
+        "conversation_id" => {"uuid", to_string(conversation_id)}
+      }
+
+      case Repo.execute_prepared(delete_query, delete_params) do
+        {:ok, _} -> :ok
+        {:error, reason} -> Logger.error("Failed to delete conversation row: #{inspect(reason)}")
+      end
+    end)
   end
 
   @doc """
@@ -331,36 +352,50 @@ defmodule ChatService.Conversations.ConversationService do
   is set to now, which takes every message up to this moment out of the
   thread. A new message brings the chat back carrying only itself.
   """
-  def clear_conversation(user_id, conversation_id) do
-    case find_conversation(user_id, conversation_id) do
-      {:ok, conversation} ->
+  def clear_conversation(user_id, conversation_id, attempts_left \\ 2) do
+    case conversation_rows(user_id, conversation_id) do
+      {:ok, {nil, _stale}} ->
+        {:error, :not_found}
+
+      {:ok, {row, stale}} ->
         now = DateTime.utc_now()
 
-        # updated_at is part of the clustering key, so writing the same value
-        # back is an upsert of the same row, with no delete to undo.
+        # Changed in place and only if the row is still there. A plain write
+        # of the same key would bring back a row that a new message had just
+        # moved, as a second copy of the chat (Dec 31 2026).
         query = """
-        INSERT INTO conversations (user_id, conversation_id, participant_id, participant_name,
-                                   last_message, last_message_at, unread_count, updated_at,
-                                   hidden, cleared_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        UPDATE conversations
+        SET last_message = ?, unread_count = ?, hidden = ?, cleared_at = ?
+        WHERE user_id = ? AND updated_at = ? AND conversation_id = ?
+        IF EXISTS
         """
 
         params = %{
-          "user_id" => {"text", to_string(user_id)},
-          "conversation_id" => {"uuid", conversation_id},
-          "participant_id" => {"text", to_string(conversation.participant_id)},
-          "participant_name" => {"text", conversation.participant_name || ""},
           "last_message" => {"text", ""},
-          "last_message_at" => {"timestamp", conversation.last_message_at || now},
           "unread_count" => {"int", 0},
-          "updated_at" => {"timestamp", conversation.updated_at || now},
           "hidden" => {"boolean", true},
-          "cleared_at" => {"timestamp", now}
+          "cleared_at" => {"timestamp", now},
+          "user_id" => {"text", to_string(user_id)},
+          "updated_at" => {"timestamp", row["updated_at"]},
+          "conversation_id" => {"uuid", conversation_id}
         }
 
         case Repo.execute_prepared(query, params) do
-          {:ok, _} ->
-            {:ok, now}
+          {:ok, result} ->
+            cond do
+              applied?(result) ->
+                # Every older copy goes, so none can take the chat's place.
+                delete_rows(user_id, conversation_id, stale)
+                {:ok, now}
+
+              attempts_left > 1 ->
+                # A message moved the chat to a newer row meanwhile: delete that one.
+                clear_conversation(user_id, conversation_id, attempts_left - 1)
+
+              true ->
+                Logger.error("Failed to clear conversation: the row kept moving")
+                {:error, :update_failed}
+            end
 
           {:error, reason} ->
             Logger.error("Failed to clear conversation: #{inspect(reason)}")
@@ -369,6 +404,14 @@ defmodule ChatService.Conversations.ConversationService do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # The first row of a conditional write says whether it was applied.
+  defp applied?(result) do
+    case Enum.to_list(result) do
+      [%{"[applied]" => applied} | _] -> applied == true
+      _ -> true
     end
   end
 
@@ -439,10 +482,8 @@ defmodule ChatService.Conversations.ConversationService do
 
     case Repo.execute_prepared(sender_query, sender_params) do
       {:ok, result} ->
-        sender_row =
-          result
-          |> Enum.to_list()
-          |> Enum.find(fn row -> to_string(row["conversation_id"]) == conversation_id end)
+        {sender_row, sender_stale} =
+          result |> Enum.to_list() |> RowCopies.split(conversation_id)
 
         if sender_row do
           participant_id = to_string(sender_row["participant_id"])
@@ -455,7 +496,7 @@ defmodule ChatService.Conversations.ConversationService do
             sender_row["participant_name"] || "",
             content,
             timestamp,
-            sender_row["updated_at"],
+            [sender_row | sender_stale],
             # Sender's unread stays at current or 0
             0,
             sender_row["cleared_at"]
@@ -473,10 +514,8 @@ defmodule ChatService.Conversations.ConversationService do
 
           case Repo.execute_prepared(recipient_query, recipient_params) do
             {:ok, recipient_result} ->
-              recipient_row =
-                recipient_result
-                |> Enum.to_list()
-                |> Enum.find(fn row -> to_string(row["conversation_id"]) == conversation_id end)
+              {recipient_row, recipient_stale} =
+                recipient_result |> Enum.to_list() |> RowCopies.split(conversation_id)
 
               if recipient_row do
                 current_unread = recipient_row["unread_count"] || 0
@@ -488,7 +527,7 @@ defmodule ChatService.Conversations.ConversationService do
                   recipient_row["participant_name"] || "",
                   content,
                   timestamp,
-                  recipient_row["updated_at"],
+                  [recipient_row | recipient_stale],
                   current_unread + 1,
                   recipient_row["cleared_at"]
                 )
@@ -514,25 +553,13 @@ defmodule ChatService.Conversations.ConversationService do
          participant_name,
          content,
          timestamp,
-         old_updated_at,
+         old_rows,
          unread_count,
          cleared_at
        ) do
-    # Delete old entry (since updated_at is part of the clustering key)
-    if old_updated_at do
-      delete_query = """
-      DELETE FROM conversations
-      WHERE user_id = ? AND updated_at = ? AND conversation_id = ?
-      """
-
-      delete_params = %{
-        "user_id" => {"text", user_id},
-        "updated_at" => {"timestamp", old_updated_at},
-        "conversation_id" => {"uuid", conversation_id}
-      }
-
-      Repo.execute_prepared(delete_query, delete_params)
-    end
+    # Delete the old entry (updated_at is part of the clustering key) and any
+    # older copy of the same chat, so a copy never outlives a new message.
+    delete_rows(user_id, conversation_id, old_rows)
 
     # Insert new entry with updated timestamp
     # A new message brings a deleted chat back, the way it does in WhatsApp,
